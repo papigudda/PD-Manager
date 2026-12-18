@@ -8,6 +8,9 @@ import {
 } from './bridgeClient';
 import { type ExtensionPrefs } from './headerCache';
 
+let lastTasksKey = '';
+let pointerDownInList = false;
+
 function fmtSpeed(bps: number): string {
   return `${(bps / 1_048_576).toFixed(1)} MB/s`;
 }
@@ -16,13 +19,22 @@ function renderTaskList(
   listEl: HTMLElement,
   tasks: DownloadSnapshot[],
 ) {
+  if (pointerDownInList) return;
   if (tasks.length === 0) {
+    if (lastTasksKey === '__empty__') return;
+    lastTasksKey = '__empty__';
     listEl.innerHTML =
       '<div style="padding: 12px; color: #64748b; text-align: center">No downloads yet. Click any download link or paste a URL above.</div>';
     return;
   }
 
   const sorted = [...tasks].sort((a, b) => b.id.localeCompare(a.id)).slice(0, 12);
+  const key = sorted
+    .map((t) => `${t.id}:${t.status}:${t.downloaded_bytes}:${t.total_bytes}:${Math.round(t.speed_bps / 1024)}`)
+    .join('|');
+  if (key === lastTasksKey) return;
+  lastTasksKey = key;
+
   listEl.innerHTML = '';
   for (const t of sorted) {
     const pct =
@@ -64,6 +76,15 @@ async function init() {
   const quickUrlEl = document.getElementById('quick-url') as HTMLInputElement;
   const quickCapBtn = document.getElementById('quick-capture') as HTMLButtonElement;
   const taskListEl = document.getElementById('task-list')!;
+  taskListEl.addEventListener('pointerdown', () => {
+    pointerDownInList = true;
+  });
+  window.addEventListener('pointerup', () => {
+    pointerDownInList = false;
+  });
+  window.addEventListener('pointercancel', () => {
+    pointerDownInList = false;
+  });
 
   let prefs = await loadPrefs();
   enabledEl.checked = prefs.enabled;

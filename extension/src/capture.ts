@@ -300,6 +300,8 @@ const state: UiState = {
 
 let wsConn: WebSocket | null = null;
 let pollHandle: number | null = null;
+let pauseBusy = false;
+let speedCapInteracting = false;
 
 function showToast(msg: string, border = '#2563EB') {
   const root = document.getElementById('toast-root');
@@ -429,6 +431,13 @@ function subscribeTaskUpdates(taskId: string) {
 }
 
 function ingestTaskSnapshot(snap: DownloadSnapshot) {
+  if (pauseBusy && state.task && snap.status !== 'completed') {
+    snap.status = state.task.status;
+    if (isTaskStopped(snap.status)) {
+      snap.speed_bps = 0;
+      snap.connections_active = 0;
+    }
+  }
   state.task = snap;
   state.filename = snap.filename;
   state.url = snap.url;
@@ -442,10 +451,15 @@ function ingestTaskSnapshot(snap: DownloadSnapshot) {
       clearInterval(pollHandle);
       pollHandle = null;
     }
-  } else {
-    state.viewState = 'progress';
+    render();
+    return;
   }
-  render();
+  state.viewState = 'progress';
+  if (document.getElementById('prog-speed-val')) {
+    updateProgressDom();
+  } else {
+    render();
+  }
 }
 
 async function runProbeAndZipInspect() {
@@ -914,67 +928,170 @@ function renderSparkline(): string {
   `;
 }
 
+function isTaskStopped(status: DownloadSnapshot['status']): boolean {
+  return (
+    status === 'paused' ||
+    status === 'queued' ||
+    status === 'expired' ||
+    status === 'blocked_html' ||
+    status === 'error'
+  );
+}
+
+function isTaskErrored(status: DownloadSnapshot['status']): boolean {
+  return status === 'expired' || status === 'blocked_html' || status === 'error';
+}
+
+function renderSegTrackInner(t: DownloadSnapshot, pct: number): string {
+  if (t.segments.length > 0) {
+    return t.segments
+      .map((s) => {
+        const slen = Math.max(1, s.end_byte - s.start_byte);
+        const spct = Math.min(100, (s.downloaded_bytes / slen) * 100);
+        return `<div class="seg-cell"><div class="seg-cell-fill ${s.state === 'stealing' ? 'stealing' : ''}" style="width:${spct.toFixed(1)}%;"></div></div>`;
+      })
+      .join('');
+  }
+  return `<div class="seg-cell" style="grid-column:1 / -1;"><div class="seg-cell-fill" style="width:${pct.toFixed(1)}%;"></div></div>`;
+}
+
+function renderExpiredBannerHtml(t: DownloadSnapshot): string {
+  if (!isTaskErrored(t.status)) return '';
+  return `<div class="banner-warn">
+    <div class="banner-msg"><strong>${escapeHtml(t.status)}</strong> · ${escapeHtml(t.error_message || 'Session expired — progress saved safely in .pdpart')}</div>
+    <div style="display:flex;gap:4px;min-width:0;width:100%;">
+      <input id="inp-refresh-url" class="field-input mono" style="height:24px;flex:1;min-width:0;" value="${escapeHtml(state.refreshInput || t.url)}" />
+      <button id="btn-refresh-link" class="btn btn-sm" style="flex-shrink:0;" ${state.refreshBusy ? 'disabled' : ''}>${state.refreshBusy ? 'Refreshing...' : 'Refresh Link'}</button>
+    </div>
+  </div>`;
+}
+
+function pauseModeForTask(t: DownloadSnapshot): 'retry' | 'resume' | 'pause' {
+  if (isTaskErrored(t.status)) return 'retry';
+  if (t.status === 'paused' || t.status === 'queued') return 'resume';
+  return 'pause';
+}
+
+function renderPauseButtonContent(t: DownloadSnapshot): string {
+  const mode = pauseModeForTask(t);
+  return mode === 'retry'
+    ? `${ICONS.play} Retry`
+    : mode === 'resume'
+      ? `${ICONS.play} Resume`
+      : `${ICONS.pause} Pause`;
+}
+
+function renderSpeedCapOptions(): string {
+  const presets = [0, 100, 50, 25, 10, 5, 2, 1];
+  const values = presets.includes(state.speedCapMBs)
+    ? presets
+    : [0, state.speedCapMBs, 100, 50, 25, 10, 5, 2, 1].filter((v, i, a) => a.indexOf(v) === i);
+  return values
+    .map((v) => {
+      const label = v === 0 ? 'Uncapped' : `${v} MB/s`;
+      return `<option value="${v}" ${state.speedCapMBs === v ? 'selected' : ''}>${label}</option>`;
+    })
+    .join('');
+}
+
+function renderProgressRightContent(t: DownloadSnapshot | null): string {
+  const segs = t?.segments ?? [];
+  const isErrored = t ? isTaskErrored(t.status) : false;
+  if (state.progressTab === 'threads') {
+    if (segs.length > 0) {
+      return `<div id="prog-scroll-box" style="flex:1;overflow-y:auto;">
+        <table class="tel-table">
+          <thead><tr><th style="width:14%;">Thread</th><th style="width:32%;">Byte Range</th><th style="width:24%;">Progress</th><th style="width:15%;">Speed</th><th style="width:15%;">State</th></tr></thead>
+          <tbody>
+            ${segs
+              .map((s) => {
+                const len = Math.max(1, s.end_byte - s.start_byte);
+                const pct = Math.min(100, (s.downloaded_bytes / len) * 100);
+                return `<tr>
+                  <td class="mono">T-${String(s.id).padStart(2, '0')}</td>
+                  <td class="mono" style="color:var(--text-secondary);">${formatBytes(s.start_byte)}–${formatBytes(s.end_byte)}</td>
+                  <td><div style="display:flex;align-items:center;gap:6px;"><div style="flex:1;height:5px;background:var(--track-bg);border-radius:2px;overflow:hidden;"><div style="width:${pct.toFixed(0)}%;height:100%;background:${s.state === 'stealing' ? 'var(--electric-sky)' : 'var(--speed-cobalt)'};"></div></div><span class="mono" style="font-size:10px;width:28px;text-align:right;">${pct.toFixed(0)}%</span></div></td>
+                  <td class="mono">${s.state === 'done' ? '—' : `${(s.speed_bps / MB).toFixed(1)} MB/s`}</td>
+                  <td class="mono">${s.state}</td>
+                </tr>`;
+              })
+              .join('')}
+          </tbody>
+        </table>
+      </div>`;
+    }
+    return `<div id="prog-scroll-box" class="pane-scroll" style="background:var(--pure-canvas);justify-content:center;">
+      <div class="${isErrored ? 'banner-err' : 'inset-card'}" style="max-width:440px;margin:0 auto;width:100%;">
+        <div style="font-weight:600;margin-bottom:4px;">
+          ${isErrored ? `Transfer ${escapeHtml(t?.status ?? 'error')}` : t?.status === 'probing' ? 'Probing Remote Server...' : t?.status === 'paused' ? 'Download Paused' : 'Waiting for Segment Workers'}
+        </div>
+        <div class="banner-msg" style="color:var(--text-secondary);">
+          ${
+            isErrored
+              ? escapeHtml(t?.error_message || 'No active transfer threads. Click Retry or update the download link on the left.')
+              : t?.status === 'paused'
+                ? 'Progress is safely saved in .pdpart. Click Resume anytime to continue.'
+                : 'Opening HTTPS/HTTP2 connections and allocating sparse .pdpart ranges...'
+          }
+        </div>
+      </div>
+    </div>`;
+  }
+
+  return `<div id="prog-scroll-box" style="flex:1;overflow-y:auto;">
+    <table class="tel-table">
+      <thead><tr><th>Destination File</th><th style="width:22%;">Size</th><th style="width:22%;">Status</th></tr></thead>
+      <tbody>
+        <tr>
+          <td class="mono" title="${escapeHtml(t?.final_path ?? state.folder)}">${escapeHtml(t?.final_path ?? state.folder)}</td>
+          <td class="mono">${formatBytes(t?.total_bytes ?? 0)}</td>
+          <td class="mono">${escapeHtml(t?.status ?? 'active')}</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>`;
+}
+
 function renderProgressLeft(): string {
   const t = state.task;
   if (!t) return '<div class="pd-left-pane"><div class="pane-scroll">Connecting...</div></div>';
   const pct =
     t.total_bytes > 0 ? Math.min(100, (t.downloaded_bytes / t.total_bytes) * 100) : 0;
   const speedMBs = t.speed_bps / MB;
-  const isPaused = t.status === 'paused' || t.status === 'queued';
-  const isExpired = t.status === 'expired' || t.status === 'blocked_html' || t.status === 'error';
-  const isStopped = isPaused || isExpired;
+  const isExpired = isTaskErrored(t.status);
+  const isStopped = isTaskStopped(t.status);
   const segCount = Math.max(1, t.segments.length || 8);
 
   return `
     <div class="pd-left-pane">
       <div class="pane-scroll">
         <div>
-          <div class="file-title" title="${escapeHtml(t.filename)}">${escapeHtml(t.filename)}</div>
-          <div class="mono" style="font-size:11px;color:var(--text-muted);margin-top:2px;">
-            ${formatBytes(t.downloaded_bytes)} / ${formatBytes(t.total_bytes)} · ${t.status}
+          <div id="prog-file-title" class="file-title" title="${escapeHtml(t.filename)}">${escapeHtml(t.filename)}</div>
+          <div id="prog-status-line" class="mono" style="font-size:11px;color:var(--text-muted);margin-top:2px;">
+            ${formatBytes(t.downloaded_bytes)} / ${formatBytes(t.total_bytes)} · ${escapeHtml(t.status)}
           </div>
         </div>
 
         <div class="inset-card">
           <div class="speed-readout">
-            <span class="mono speed-big">${isStopped ? '0.0 MB/s' : `${speedMBs.toFixed(1)} MB/s`}</span>
+            <span id="prog-speed-val" class="mono speed-big">${isStopped ? '0.0 MB/s' : `${speedMBs.toFixed(1)} MB/s`}</span>
             <div class="mono" style="display:flex;gap:8px;font-size:12px;">
-              <span style="font-weight:600;color:var(--speed-cobalt);">${pct.toFixed(1)}%</span>
-              <span style="color:var(--text-muted);">ETA ${formatEta(t.eta_secs)}</span>
+              <span id="prog-pct-val" style="font-weight:600;color:var(--speed-cobalt);">${pct.toFixed(1)}%</span>
+              <span id="prog-eta-val" style="color:var(--text-muted);">ETA ${formatEta(t.eta_secs)}</span>
             </div>
           </div>
-          <div class="seg-track" style="margin-top:8px;grid-template-columns:repeat(${Math.min(16, segCount)},minmax(0,1fr));">
-            ${
-              t.segments.length > 0
-                ? t.segments
-                    .map((s) => {
-                      const slen = Math.max(1, s.end_byte - s.start_byte);
-                      const spct = Math.min(100, (s.downloaded_bytes / slen) * 100);
-                      return `<div class="seg-cell"><div class="seg-cell-fill ${s.state === 'stealing' ? 'stealing' : ''}" style="width:${spct.toFixed(1)}%;"></div></div>`;
-                    })
-                    .join('')
-                : `<div class="seg-cell" style="grid-column:1 / -1;"><div class="seg-cell-fill" style="width:${pct.toFixed(1)}%;"></div></div>`
-            }
+          <div id="prog-seg-track" class="seg-track" style="margin-top:8px;grid-template-columns:repeat(${Math.min(16, segCount)},minmax(0,1fr));">
+            ${renderSegTrackInner(t, pct)}
           </div>
         </div>
 
-        ${renderSparkline()}
+        <div id="prog-sparkline-slot">${renderSparkline()}</div>
 
-        ${
-          isExpired
-            ? `<div class="banner-warn">
-                <div class="banner-msg"><strong>${escapeHtml(t.status)}</strong> · ${escapeHtml(t.error_message || 'Session expired — progress saved safely in .pdpart')}</div>
-                <div style="display:flex;gap:4px;min-width:0;width:100%;">
-                  <input id="inp-refresh-url" class="field-input mono" style="height:24px;flex:1;min-width:0;" value="${escapeHtml(state.refreshInput || t.url)}" />
-                  <button id="btn-refresh-link" class="btn btn-sm" style="flex-shrink:0;">${state.refreshBusy ? 'Refreshing...' : 'Refresh Link'}</button>
-                </div>
-              </div>`
-            : ''
-        }
+        <div id="prog-expired-slot" data-expired="${isExpired ? '1' : '0'}">${renderExpiredBannerHtml(t)}</div>
 
         <div class="stat-grid">
-          <div class="stat-pair"><span style="color:var(--text-muted);">Channels</span><span class="mono">${t.connections_active} / ${t.connections_max}</span></div>
-          <div class="stat-pair"><span style="color:var(--text-muted);">Elapsed</span><span class="mono">${formatEta(t.elapsed_secs)}</span></div>
+          <div class="stat-pair"><span style="color:var(--text-muted);">Channels</span><span id="prog-channels-val" class="mono">${t.connections_active} / ${t.connections_max}</span></div>
+          <div class="stat-pair"><span style="color:var(--text-muted);">Elapsed</span><span id="prog-elapsed-val" class="mono">${formatEta(t.elapsed_secs)}</span></div>
           <div class="stat-pair"><span style="color:var(--text-muted);">Storage</span><span class="mono">Sparse .pdpart</span></div>
           <div class="stat-pair"><span style="color:var(--text-muted);">Background</span><span class="mono" style="color:var(--status-green-text);">Safe if closed</span></div>
         </div>
@@ -982,11 +1099,7 @@ function renderProgressLeft(): string {
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:4px;">
           <span style="font-size:11px;color:var(--text-muted);">Global Speed Cap:</span>
           <select id="sel-speed-cap" class="field-input mono" style="height:24px;width:110px;">
-            <option value="0" ${state.speedCapMBs === 0 ? 'selected' : ''}>Uncapped</option>
-            <option value="100" ${state.speedCapMBs === 100 ? 'selected' : ''}>100 MB/s</option>
-            <option value="50" ${state.speedCapMBs === 50 ? 'selected' : ''}>50 MB/s</option>
-            <option value="10" ${state.speedCapMBs === 10 ? 'selected' : ''}>10 MB/s</option>
-            <option value="2" ${state.speedCapMBs === 2 ? 'selected' : ''}>2 MB/s</option>
+            ${renderSpeedCapOptions()}
           </select>
         </div>
       </div>
@@ -994,7 +1107,7 @@ function renderProgressLeft(): string {
       <div class="pd-footer">
         <button id="btn-prog-cancel" class="btn">Cancel &amp; Delete</button>
         <div style="display:flex;gap:6px;">
-          <button id="btn-prog-pause" class="btn">${isExpired ? `${ICONS.play} Retry` : isPaused ? `${ICONS.play} Resume` : `${ICONS.pause} Pause`}</button>
+          <button id="btn-prog-pause" class="btn" data-pause-mode="${pauseModeForTask(t)}" ${pauseBusy ? 'disabled' : ''}>${renderPauseButtonContent(t)}</button>
           <button id="btn-open-queue" class="btn btn-primary">Open Main Queue</button>
         </div>
       </div>
@@ -1007,70 +1120,139 @@ function renderProgressRight(): string {
   const segs = t?.segments ?? [];
   const tabs = `
     <div class="tabs-bar">
-      <button class="insp-tab ${state.progressTab === 'threads' ? 'active' : ''}" data-prog-tab="threads">Threads (${segs.length})</button>
-      <button class="insp-tab ${state.progressTab === 'files' ? 'active' : ''}" data-prog-tab="files">File Target</button>
+      <button id="prog-threads-tab" class="insp-tab ${state.progressTab === 'threads' ? 'active' : ''}" data-prog-tab="threads">Threads (${segs.length})</button>
+      <button id="prog-files-tab" class="insp-tab ${state.progressTab === 'files' ? 'active' : ''}" data-prog-tab="files">File Target</button>
     </div>
   `;
 
-  const isErrored = t?.status === 'error' || t?.status === 'expired' || t?.status === 'blocked_html';
-  const body =
-    state.progressTab === 'threads'
-      ? segs.length > 0
-        ? `<div style="flex:1;overflow-y:auto;">
-            <table class="tel-table">
-              <thead><tr><th style="width:14%;">Thread</th><th style="width:32%;">Byte Range</th><th style="width:24%;">Progress</th><th style="width:15%;">Speed</th><th style="width:15%;">State</th></tr></thead>
-              <tbody>
-                ${segs
-                  .map((s) => {
-                    const len = Math.max(1, s.end_byte - s.start_byte);
-                    const pct = Math.min(100, (s.downloaded_bytes / len) * 100);
-                    return `<tr>
-                      <td class="mono">T-${String(s.id).padStart(2, '0')}</td>
-                      <td class="mono" style="color:var(--text-secondary);">${formatBytes(s.start_byte)}–${formatBytes(s.end_byte)}</td>
-                      <td><div style="display:flex;align-items:center;gap:6px;"><div style="flex:1;height:5px;background:var(--track-bg);border-radius:2px;overflow:hidden;"><div style="width:${pct.toFixed(0)}%;height:100%;background:${s.state === 'stealing' ? 'var(--electric-sky)' : 'var(--speed-cobalt)'};"></div></div><span class="mono" style="font-size:10px;width:28px;text-align:right;">${pct.toFixed(0)}%</span></div></td>
-                      <td class="mono">${s.state === 'done' ? '—' : `${(s.speed_bps / MB).toFixed(1)} MB/s`}</td>
-                      <td class="mono">${s.state}</td>
-                    </tr>`;
-                  })
-                  .join('')}
-              </tbody>
-            </table>
-          </div>`
-        : `<div class="pane-scroll" style="background:var(--pure-canvas);justify-content:center;">
-            <div class="${isErrored ? 'banner-err' : 'inset-card'}" style="max-width:440px;margin:0 auto;width:100%;">
-              <div style="font-weight:600;margin-bottom:4px;">
-                ${isErrored ? `Transfer ${escapeHtml(t?.status ?? 'error')}` : t?.status === 'probing' ? 'Probing Remote Server...' : 'Waiting for Segment Workers'}
-              </div>
-              <div class="banner-msg" style="color:var(--text-secondary);">
-                ${
-                  isErrored
-                    ? escapeHtml(t?.error_message || 'No active transfer threads. Click Retry or update the download link on the left.')
-                    : 'Opening HTTPS/HTTP2 connections and allocating sparse .pdpart ranges...'
-                }
-              </div>
-            </div>
-          </div>`
-      : `<div style="flex:1;overflow-y:auto;">
-          <table class="tel-table">
-            <thead><tr><th>Destination File</th><th style="width:22%;">Size</th><th style="width:22%;">Status</th></tr></thead>
-            <tbody>
-              <tr>
-                <td class="mono" title="${escapeHtml(t?.final_path ?? state.folder)}">${escapeHtml(t?.final_path ?? state.folder)}</td>
-                <td class="mono">${formatBytes(t?.total_bytes ?? 0)}</td>
-                <td class="mono">${escapeHtml(t?.status ?? 'active')}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>`;
-
   const footer = `
     <div class="pd-right-footer">
-      <span class="mono" style="font-size:11px;color:var(--text-secondary);">Written: <strong>${formatBytes(t?.downloaded_bytes ?? 0)}</strong> / ${formatBytes(t?.total_bytes ?? 0)}</span>
+      <span id="prog-written-val" class="mono" style="font-size:11px;color:var(--text-secondary);">Written: <strong>${formatBytes(t?.downloaded_bytes ?? 0)}</strong> / ${formatBytes(t?.total_bytes ?? 0)}</span>
       <span class="mono" style="font-size:11px;color:var(--text-muted);">Synced live with PD Manager Desktop</span>
     </div>
   `;
 
-  return `<div class="pd-right-pane">${tabs}${body}${footer}</div>`;
+  return `<div class="pd-right-pane">${tabs}<div id="prog-right-content" style="flex:1;display:flex;flex-direction:column;min-height:0;">${renderProgressRightContent(t)}</div>${footer}</div>`;
+}
+
+function bindExpiredBannerEvents() {
+  const byId = (id: string) => document.getElementById(id);
+  const inpRef = byId('inp-refresh-url') as HTMLInputElement | null;
+  inpRef?.addEventListener('input', () => {
+    state.refreshInput = inpRef.value;
+  });
+  byId('btn-refresh-link')?.addEventListener('click', async () => {
+    if (!state.cfg || !state.task) return;
+    const nextUrl = (state.refreshInput || state.task.url).trim();
+    if (!nextUrl) return;
+    state.refreshBusy = true;
+    const btn = byId('btn-refresh-link') as HTMLButtonElement | null;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Refreshing...';
+    }
+    try {
+      await bridgeRefreshLink(state.cfg, state.task.id, nextUrl, state.headers);
+      showToast('URL refreshed — resuming download cleanly', '#15803D');
+    } catch (e) {
+      showToast(`Refresh failed: ${String(e)}`, '#B91C1C');
+    } finally {
+      state.refreshBusy = false;
+      const doneBtn = byId('btn-refresh-link') as HTMLButtonElement | null;
+      if (doneBtn) {
+        doneBtn.disabled = false;
+        doneBtn.textContent = 'Refresh Link';
+      }
+    }
+  });
+}
+
+function updateProgressDom() {
+  const t = state.task;
+  if (!t) return;
+  const byId = (id: string) => document.getElementById(id);
+  const pct =
+    t.total_bytes > 0 ? Math.min(100, (t.downloaded_bytes / t.total_bytes) * 100) : 0;
+  const speedMBs = t.speed_bps / MB;
+  const isExpired = isTaskErrored(t.status);
+  const isStopped = isTaskStopped(t.status);
+  const segCount = Math.max(1, t.segments.length || 8);
+
+  const titleEl = byId('prog-file-title');
+  if (titleEl && titleEl.textContent !== t.filename) {
+    titleEl.textContent = t.filename;
+    titleEl.setAttribute('title', t.filename);
+  }
+  const statusLine = byId('prog-status-line');
+  if (statusLine) {
+    statusLine.textContent = `${formatBytes(t.downloaded_bytes)} / ${formatBytes(t.total_bytes)} · ${t.status}`;
+  }
+  const speedEl = byId('prog-speed-val');
+  if (speedEl) {
+    speedEl.textContent = isStopped ? '0.0 MB/s' : `${speedMBs.toFixed(1)} MB/s`;
+  }
+  const pctEl = byId('prog-pct-val');
+  if (pctEl) pctEl.textContent = `${pct.toFixed(1)}%`;
+  const etaEl = byId('prog-eta-val');
+  if (etaEl) etaEl.textContent = `ETA ${formatEta(t.eta_secs)}`;
+
+  const segTrack = byId('prog-seg-track');
+  if (segTrack) {
+    segTrack.style.gridTemplateColumns = `repeat(${Math.min(16, segCount)},minmax(0,1fr))`;
+    segTrack.innerHTML = renderSegTrackInner(t, pct);
+  }
+
+  const sparkSlot = byId('prog-sparkline-slot');
+  if (sparkSlot) sparkSlot.innerHTML = renderSparkline();
+
+  const expSlot = byId('prog-expired-slot');
+  if (expSlot) {
+    const prevExp = expSlot.dataset.expired === '1';
+    if (prevExp !== isExpired) {
+      expSlot.dataset.expired = isExpired ? '1' : '0';
+      expSlot.innerHTML = renderExpiredBannerHtml(t);
+      if (isExpired) bindExpiredBannerEvents();
+    }
+  }
+
+  const chEl = byId('prog-channels-val');
+  if (chEl) chEl.textContent = `${t.connections_active} / ${t.connections_max}`;
+  const elapEl = byId('prog-elapsed-val');
+  if (elapEl) elapEl.textContent = formatEta(t.elapsed_secs);
+
+  const pauseBtn = byId('btn-prog-pause') as HTMLButtonElement | null;
+  if (pauseBtn) {
+    pauseBtn.disabled = pauseBusy;
+    const nextMode = pauseModeForTask(t);
+    if (pauseBtn.dataset.pauseMode !== nextMode) {
+      pauseBtn.dataset.pauseMode = nextMode;
+      pauseBtn.innerHTML = renderPauseButtonContent(t);
+    }
+  }
+
+  const selCap = byId('sel-speed-cap') as HTMLSelectElement | null;
+  if (selCap && !speedCapInteracting && document.activeElement !== selCap) {
+    const want = String(state.speedCapMBs);
+    if (selCap.value !== want && Array.from(selCap.options).some((o) => o.value === want)) {
+      selCap.value = want;
+    }
+  }
+
+  const threadsTab = byId('prog-threads-tab');
+  if (threadsTab) threadsTab.textContent = `Threads (${t.segments.length})`;
+
+  const rightContent = byId('prog-right-content');
+  if (rightContent) {
+    const prevScroll = byId('prog-scroll-box')?.scrollTop ?? 0;
+    rightContent.innerHTML = renderProgressRightContent(t);
+    const nextScroll = byId('prog-scroll-box');
+    if (nextScroll && prevScroll > 0) nextScroll.scrollTop = prevScroll;
+  }
+
+  const writtenEl = byId('prog-written-val');
+  if (writtenEl) {
+    writtenEl.innerHTML = `Written: <strong>${formatBytes(t.downloaded_bytes)}</strong> / ${formatBytes(t.total_bytes)}`;
+  }
 }
 
 function renderCompleteLeft(): string {
@@ -1344,7 +1526,17 @@ function bindEvents() {
   });
 
   const selCap = byId('sel-speed-cap') as HTMLSelectElement | null;
+  selCap?.addEventListener('mousedown', () => {
+    speedCapInteracting = true;
+  });
+  selCap?.addEventListener('focus', () => {
+    speedCapInteracting = true;
+  });
+  selCap?.addEventListener('blur', () => {
+    speedCapInteracting = false;
+  });
   selCap?.addEventListener('change', () => {
+    speedCapInteracting = false;
     state.speedCapMBs = Number(selCap.value) || 0;
     if (state.cfg) {
       void bridgeSetBandwidth(
@@ -1358,17 +1550,27 @@ function bindEvents() {
   });
 
   byId('btn-prog-pause')?.addEventListener('click', async () => {
-    if (!state.cfg || !state.task) return;
-    if (
-      state.task.status === 'paused' ||
-      state.task.status === 'queued' ||
-      state.task.status === 'error' ||
-      state.task.status === 'expired' ||
-      state.task.status === 'blocked_html'
-    ) {
-      await bridgeResumeTask(state.cfg, state.task.id);
-    } else {
-      await bridgePauseTask(state.cfg, state.task.id);
+    if (!state.cfg || !state.task || pauseBusy) return;
+    const t = state.task;
+    const shouldResume = isTaskStopped(t.status);
+    pauseBusy = true;
+    t.status = shouldResume ? 'probing' : 'paused';
+    if (!shouldResume) {
+      t.speed_bps = 0;
+      t.connections_active = 0;
+    }
+    updateProgressDom();
+    try {
+      if (shouldResume) {
+        await bridgeResumeTask(state.cfg, t.id);
+      } else {
+        await bridgePauseTask(state.cfg, t.id);
+      }
+    } catch (e) {
+      showToast(`Action failed: ${String(e)}`, '#B91C1C');
+    } finally {
+      pauseBusy = false;
+      updateProgressDom();
     }
   });
 
@@ -1378,25 +1580,7 @@ function bindEvents() {
     window.close();
   });
 
-  const inpRef = byId('inp-refresh-url') as HTMLInputElement | null;
-  inpRef?.addEventListener('input', () => {
-    state.refreshInput = inpRef.value;
-  });
-  byId('btn-refresh-link')?.addEventListener('click', async () => {
-    if (!state.cfg || !state.task) return;
-    const nextUrl = (state.refreshInput || state.task.url).trim();
-    if (!nextUrl) return;
-    state.refreshBusy = true;
-    render();
-    try {
-      await bridgeRefreshLink(state.cfg, state.task.id, nextUrl, state.headers);
-      showToast('URL refreshed — resuming download cleanly', '#15803D');
-    } catch (e) {
-      showToast(`Refresh failed: ${String(e)}`, '#B91C1C');
-    }
-    state.refreshBusy = false;
-    render();
-  });
+  bindExpiredBannerEvents();
 
   byId('btn-open-queue')?.addEventListener('click', () => {
     if (state.cfg) void bridgeShowMainWindow(state.cfg);

@@ -749,6 +749,12 @@ impl PdGuiApp {
             }
 
             Message::PauseTask(id) => {
+                if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+                    t.status = DownloadStatus::Paused;
+                    t.speed_bps = 0;
+                    t.eta_secs = None;
+                    t.connections_active = 0;
+                }
                 let eng = Arc::clone(&self.engine);
                 Task::perform(
                     async move {
@@ -759,6 +765,12 @@ impl PdGuiApp {
                 )
             }
             Message::ResumeTask(id) => {
+                if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+                    if t.status != DownloadStatus::Completed {
+                        t.status = DownloadStatus::Probing;
+                        t.error_message = None;
+                    }
+                }
                 let eng = Arc::clone(&self.engine);
                 Task::perform(
                     async move {

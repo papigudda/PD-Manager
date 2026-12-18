@@ -242,6 +242,7 @@ struct TaskEntry {
     control_tx: watch::Sender<ControlSignal>,
     settled_notify: Arc<Notify>,
     worker_active: bool,
+    worker_gen: u64,
 }
 
 struct WorkerAtomics {
@@ -389,6 +390,7 @@ impl DownloadEngine {
                     control_tx: tx,
                     settled_notify: Arc::new(Notify::new()),
                     worker_active: false,
+                    worker_gen: 0,
                 },
             );
         }
@@ -548,7 +550,7 @@ impl DownloadEngine {
     pub async fn promote_queued(self: &Arc<Self>) {
         let max_conc = self.tuning.read().await.max_concurrent_downloads;
         let now = epoch_now();
-        let to_start: Vec<String> = {
+        let to_start: Vec<(String, u64)> = {
             let mut guard = self.tasks.write().await;
             let active_count = guard
                 .values()
@@ -576,8 +578,9 @@ impl DownloadEngine {
                 .collect();
             candidates.sort();
             candidates.truncate(available);
-            for cid in &candidates {
-                if let Some(entry) = guard.get_mut(cid) {
+            let mut started = Vec::with_capacity(candidates.len());
+            for cid in candidates {
+                if let Some(entry) = guard.get_mut(&cid) {
                     let (tx, _) = watch::channel(ControlSignal::Run);
                     entry.control_tx = tx;
                     entry.request.start_immediately = true;
@@ -586,14 +589,16 @@ impl DownloadEngine {
                     entry.snapshot.status = DownloadStatus::Probing;
                     entry.snapshot.error_message = None;
                     entry.worker_active = true;
+                    entry.worker_gen = entry.worker_gen.wrapping_add(1);
                     let _ = self.events_tx.send(entry.snapshot.clone());
+                    started.push((cid, entry.worker_gen));
                 }
             }
-            candidates
+            started
         };
 
-        for id in to_start {
-            self.spawn_worker(id);
+        for (id, worker_gen) in to_start {
+            self.spawn_worker(id, worker_gen);
         }
     }
 
@@ -710,6 +715,7 @@ impl DownloadEngine {
             })?;
         }
 
+        let worker_gen = if should_start_now { 1 } else { 0 };
         {
             let mut guard = self.tasks.write().await;
             guard.insert(
@@ -722,6 +728,7 @@ impl DownloadEngine {
                     control_tx,
                     settled_notify: Arc::new(Notify::new()),
                     worker_active: should_start_now,
+                    worker_gen,
                 },
             );
         }
@@ -729,7 +736,7 @@ impl DownloadEngine {
         let _ = self.events_tx.send(snapshot.clone());
 
         if should_start_now {
-            self.spawn_worker(id);
+            self.spawn_worker(id, worker_gen);
         }
 
         Ok(snapshot)
@@ -750,7 +757,12 @@ impl DownloadEngine {
                 entry.snapshot.speed_bps = 0;
                 entry.snapshot.eta_secs = None;
                 entry.snapshot.connections_active = 0;
-                entry.worker_active = false;
+                for seg in &mut entry.snapshot.segments {
+                    seg.speed_bps = 0;
+                    if matches!(seg.state, SegmentState::Active | SegmentState::Stealing) {
+                        seg.state = SegmentState::Paused;
+                    }
+                }
             }
             let _ = self.events_tx.send(entry.snapshot.clone());
         }
@@ -758,8 +770,42 @@ impl DownloadEngine {
         Ok(())
     }
 
+    async fn wait_previous_worker_settled(&self, id: &str) -> Result<()> {
+        let prev_notify = {
+            let guard = self.tasks.read().await;
+            let entry = guard
+                .get(id)
+                .ok_or_else(|| CoreError::TaskNotFound(id.into()))?;
+            if entry.worker_active {
+                let _ = entry.control_tx.send(ControlSignal::Cancel);
+                Some(Arc::clone(&entry.settled_notify))
+            } else {
+                None
+            }
+        };
+        if let Some(notify) = prev_notify {
+            let _ = tokio::time::timeout(Duration::from_millis(800), notify.notified()).await;
+        }
+        Ok(())
+    }
+
     pub async fn resume(self: &Arc<Self>, id: &str) -> Result<()> {
         {
+            let guard = self.tasks.read().await;
+            let entry = guard
+                .get(id)
+                .ok_or_else(|| CoreError::TaskNotFound(id.into()))?;
+            if entry.snapshot.status == DownloadStatus::Completed
+                || (matches!(
+                    entry.snapshot.status,
+                    DownloadStatus::Downloading | DownloadStatus::Probing
+                ) && entry.worker_active)
+            {
+                return Ok(());
+            }
+        }
+        self.wait_previous_worker_settled(id).await?;
+        let next_gen = {
             let mut guard = self.tasks.write().await;
             let entry = guard
                 .get_mut(id)
@@ -775,9 +821,11 @@ impl DownloadEngine {
             entry.snapshot.status = DownloadStatus::Probing;
             entry.snapshot.error_message = None;
             entry.worker_active = true;
+            entry.worker_gen = entry.worker_gen.wrapping_add(1);
             let _ = self.events_tx.send(entry.snapshot.clone());
-        }
-        self.spawn_worker(id.to_string());
+            entry.worker_gen
+        };
+        self.spawn_worker(id.to_string(), next_gen);
         Ok(())
     }
 
@@ -788,7 +836,8 @@ impl DownloadEngine {
         new_url: String,
         new_headers: Option<HashMap<String, String>>,
     ) -> Result<()> {
-        {
+        self.wait_previous_worker_settled(id).await?;
+        let next_gen = {
             let mut guard = self.tasks.write().await;
             let entry = guard
                 .get_mut(id)
@@ -803,9 +852,11 @@ impl DownloadEngine {
             let (tx, _) = watch::channel(ControlSignal::Run);
             entry.control_tx = tx;
             entry.worker_active = true;
+            entry.worker_gen = entry.worker_gen.wrapping_add(1);
             let _ = self.events_tx.send(entry.snapshot.clone());
-        }
-        self.spawn_worker(id.to_string());
+            entry.worker_gen
+        };
+        self.spawn_worker(id.to_string(), next_gen);
         Ok(())
     }
 
@@ -877,7 +928,7 @@ impl DownloadEngine {
         }
     }
 
-    fn spawn_worker(self: &Arc<Self>, id: String) {
+    fn spawn_worker(self: &Arc<Self>, id: String, worker_gen: u64) {
         let engine = Arc::clone(self);
         tokio::spawn(async move {
             let _guard = {
@@ -886,13 +937,15 @@ impl DownloadEngine {
                     .get(&id)
                     .map(|e| FinishGuard(Arc::clone(&e.settled_notify)))
             };
-            if let Err(err) = engine.execute_download(&id).await {
-                engine.handle_task_error(&id, err).await;
+            if let Err(err) = engine.execute_download(&id, worker_gen).await {
+                engine.handle_task_error(&id, worker_gen, err).await;
             }
             {
                 let mut guard = engine.tasks.write().await;
                 if let Some(entry) = guard.get_mut(&id) {
-                    entry.worker_active = false;
+                    if entry.worker_gen == worker_gen {
+                        entry.worker_active = false;
+                    }
                 }
             }
             drop(_guard);
@@ -900,7 +953,7 @@ impl DownloadEngine {
         });
     }
 
-    async fn handle_task_error(&self, id: &str, err: CoreError) {
+    async fn handle_task_error(&self, id: &str, worker_gen: u64, err: CoreError) {
         let (status, msg) = match &err {
             CoreError::UrlExpired { .. } => (DownloadStatus::Expired, err.to_string()),
             CoreError::HtmlBlockPage { .. } => (DownloadStatus::BlockedHtml, err.to_string()),
@@ -913,6 +966,9 @@ impl DownloadEngine {
             let Some(entry) = guard.get_mut(id) else {
                 return;
             };
+            if entry.worker_gen != worker_gen {
+                return;
+            }
             entry.worker_active = false;
             if matches!(err, CoreError::Cancelled)
                 && entry.snapshot.status == DownloadStatus::Paused
@@ -963,7 +1019,7 @@ impl DownloadEngine {
         }
     }
 
-    async fn execute_download(self: &Arc<Self>, id: &str) -> Result<()> {
+    async fn execute_download(self: &Arc<Self>, id: &str, worker_gen: u64) -> Result<()> {
         let started_at = Instant::now();
         let (mut req, prev_total, prev_etag, prev_last_mod, prev_final, prev_part, mut intervals, mut control_rx) = {
             let guard = self.tasks.read().await;
@@ -986,14 +1042,23 @@ impl DownloadEngine {
         let profile = BrowserProfile::from_label(&req.tls_profile);
         let client = self.get_client(profile, &tuning).await?;
 
-        // Probe with clean retry on transient network drops
+        // Probe with clean retry on transient network drops, interruptible by Pause/Cancel.
         let info = {
             let mut attempt = 0u32;
             loop {
                 if *control_rx.borrow() != ControlSignal::Run {
                     return Err(CoreError::Cancelled);
                 }
-                match probe_url(&client, &req.url, &req.headers, req.filename.as_deref()).await {
+                let probe_res = tokio::select! {
+                    _ = control_rx.changed() => {
+                        if *control_rx.borrow() != ControlSignal::Run {
+                            return Err(CoreError::Cancelled);
+                        }
+                        continue;
+                    }
+                    res = probe_url(&client, &req.url, &req.headers, req.filename.as_deref()) => res,
+                };
+                match probe_res {
                     Ok(i) => break i,
                     Err(e)
                         if attempt < 2
@@ -1084,9 +1149,15 @@ impl DownloadEngine {
             }
         }
 
+        if *control_rx.borrow() != ControlSignal::Run {
+            return Err(CoreError::Cancelled);
+        }
         let persisted_meta = {
             let mut guard = self.tasks.write().await;
             if let Some(entry) = guard.get_mut(id) {
+                if entry.worker_gen != worker_gen || entry.snapshot.status == DownloadStatus::Paused {
+                    return Err(CoreError::Cancelled);
+                }
                 entry.snapshot.filename = resolved_name.clone();
                 entry.snapshot.url = info.final_url.clone();
                 entry.snapshot.final_path = final_path.to_string_lossy().into_owned();
@@ -1111,6 +1182,7 @@ impl DownloadEngine {
             return self
                 .download_single_stream(
                     id,
+                    worker_gen,
                     &client,
                     &info.final_url,
                     total_bytes,
@@ -1180,6 +1252,7 @@ impl DownloadEngine {
                             engine_writer
                                 .publish_progress_tick(
                                     &id_writer,
+                                    worker_gen,
                                     &intervals,
                                     &queue_writer,
                                     &mut meter,
@@ -1200,6 +1273,7 @@ impl DownloadEngine {
                 engine_writer
                     .publish_progress_tick(
                         &id_writer,
+                        worker_gen,
                         &intervals,
                         &queue_writer,
                         &mut meter,
@@ -1258,12 +1332,19 @@ impl DownloadEngine {
                             continue;
                         }
 
-                        let resp_res = c
-                            .get(&u)
-                            .headers(to_header_map(&h))
-                            .header(RANGE, format!("bytes={cur_offset}-{}", cur_end - 1))
-                            .send()
-                            .await;
+                        let resp_res = tokio::select! {
+                            _ = ctrl.changed() => {
+                                if *ctrl.borrow() != ControlSignal::Run {
+                                    break;
+                                }
+                                continue;
+                            }
+                            res = c
+                                .get(&u)
+                                .headers(to_header_map(&h))
+                                .header(RANGE, format!("bytes={cur_offset}-{}", cur_end - 1))
+                                .send() => res,
+                        };
 
                         let resp = match resp_res {
                             Ok(r) => r,
@@ -1455,17 +1536,17 @@ impl DownloadEngine {
                 if matches!(err, CoreError::RateLimited { .. }) {
                     aimd.on_congestion_or_429();
                 }
-                self.save_intervals(id, &updated_intervals).await;
+                self.save_intervals(id, worker_gen, &updated_intervals).await;
                 return Err(err);
             }
 
             if *control_rx.borrow() != ControlSignal::Run {
-                self.save_intervals(id, &updated_intervals).await;
+                self.save_intervals(id, worker_gen, &updated_intervals).await;
                 return Err(CoreError::Cancelled);
             }
 
             if !updated_intervals.is_complete(total_bytes) {
-                self.save_intervals(id, &updated_intervals).await;
+                self.save_intervals(id, worker_gen, &updated_intervals).await;
                 return Err(CoreError::Transport(
                     "incomplete byte range after workers finished".into(),
                 ));
@@ -1493,6 +1574,7 @@ impl DownloadEngine {
 
         self.mark_completed(
             id,
+            worker_gen,
             total_bytes,
             intervals,
             final_sha,
@@ -1540,6 +1622,7 @@ impl DownloadEngine {
     async fn download_single_stream(
         self: &Arc<Self>,
         id: &str,
+        worker_gen: u64,
         client: &Client,
         url: &str,
         total_hint: u64,
@@ -1550,12 +1633,23 @@ impl DownloadEngine {
         started_at: Instant,
         control_rx: &mut watch::Receiver<ControlSignal>,
     ) -> Result<()> {
-        let resp = client
-            .get(url)
-            .headers(to_header_map(&req.headers))
-            .send()
-            .await
-            .map_err(|e| CoreError::Transport(e.to_string()))?;
+        let resp = tokio::select! {
+            _ = control_rx.changed() => {
+                if *control_rx.borrow() != ControlSignal::Run {
+                    return Err(CoreError::Cancelled);
+                }
+                client
+                    .get(url)
+                    .headers(to_header_map(&req.headers))
+                    .send()
+                    .await
+                    .map_err(|e| CoreError::Transport(e.to_string()))?
+            }
+            res = client
+                .get(url)
+                .headers(to_header_map(&req.headers))
+                .send() => res.map_err(|e| CoreError::Transport(e.to_string()))?,
+        };
         let status = resp.status().as_u16();
         if status == 401 || status == 403 {
             return Err(CoreError::UrlExpired { status });
@@ -1607,6 +1701,7 @@ impl DownloadEngine {
                     let bps = meter.record_tick(bytes, dt);
                     self.publish_single_stream_progress(
                         id,
+                        worker_gen,
                         offset,
                         total_hint,
                         bps,
@@ -1654,14 +1749,22 @@ impl DownloadEngine {
         };
         let mut intervals = ByteIntervalSet::new();
         intervals.add_range(0, offset);
-        self.mark_completed(id, offset, intervals, final_sha, started_at.elapsed().as_secs())
-            .await;
+        self.mark_completed(
+            id,
+            worker_gen,
+            offset,
+            intervals,
+            final_sha,
+            started_at.elapsed().as_secs(),
+        )
+        .await;
         Ok(())
     }
 
     async fn publish_single_stream_progress(
         &self,
         id: &str,
+        worker_gen: u64,
         downloaded: u64,
         total_hint: u64,
         speed_bps: u64,
@@ -1669,6 +1772,14 @@ impl DownloadEngine {
     ) {
         let mut guard = self.tasks.write().await;
         if let Some(entry) = guard.get_mut(id) {
+            if entry.worker_gen != worker_gen
+                || !matches!(
+                    entry.snapshot.status,
+                    DownloadStatus::Downloading | DownloadStatus::Probing
+                )
+            {
+                return;
+            }
             let total = entry.snapshot.total_bytes.max(total_hint);
             entry.snapshot.total_bytes = total;
             entry.snapshot.downloaded_bytes = downloaded;
@@ -1695,6 +1806,7 @@ impl DownloadEngine {
     async fn publish_progress_tick(
         &self,
         id: &str,
+        worker_gen: u64,
         intervals: &ByteIntervalSet,
         queue: &Arc<Mutex<Vec<WorkerSlice>>>,
         meter: &mut RollingSpeedMeter,
@@ -1741,6 +1853,14 @@ impl DownloadEngine {
 
         let mut guard = self.tasks.write().await;
         if let Some(entry) = guard.get_mut(id) {
+            if entry.worker_gen != worker_gen
+                || !matches!(
+                    entry.snapshot.status,
+                    DownloadStatus::Downloading | DownloadStatus::Probing
+                )
+            {
+                return;
+            }
             entry.intervals = intervals.clone();
             let live_written: u64 = segments.iter().map(|s| s.downloaded_bytes).sum();
             let disk_written = intervals.total_downloaded();
@@ -1760,12 +1880,15 @@ impl DownloadEngine {
         }
     }
 
-    async fn save_intervals(&self, id: &str, intervals: &ByteIntervalSet) {
+    async fn save_intervals(&self, id: &str, worker_gen: u64, intervals: &ByteIntervalSet) {
         let persisted = {
             let mut guard = self.tasks.write().await;
             let Some(entry) = guard.get_mut(id) else {
                 return;
             };
+            if entry.worker_gen != worker_gen {
+                return;
+            }
             entry.intervals = intervals.clone();
             entry.snapshot.downloaded_bytes = intervals.total_downloaded();
             self.to_persisted(entry)
@@ -1777,6 +1900,7 @@ impl DownloadEngine {
     async fn mark_completed(
         &self,
         id: &str,
+        worker_gen: u64,
         total_bytes: u64,
         intervals: ByteIntervalSet,
         sha256: String,
@@ -1787,6 +1911,9 @@ impl DownloadEngine {
             let Some(entry) = guard.get_mut(id) else {
                 return;
             };
+            if entry.worker_gen != worker_gen {
+                return;
+            }
             entry.worker_active = false;
             entry.intervals = intervals;
             entry.snapshot.total_bytes = total_bytes;
@@ -2052,7 +2179,7 @@ mod tests {
                         ""
                     };
                     if !no_range {
-                        if let Some(r) = range_hdr.and_then(|s| s.strip_prefix("bytes=")) {
+                        if let Some(r) = range_hdr.as_deref().and_then(|s| s.strip_prefix("bytes=")) {
                             if let Some((s_str, e_str)) = r.split_once('-') {
                                 let start: usize = s_str.parse().unwrap_or(0);
                                 let end: usize = e_str
@@ -2211,5 +2338,120 @@ mod tests {
         assert_eq!(go_done.status, DownloadStatus::Completed);
         assert_eq!(go_done.filename, "real-movie.mkv");
         engine.remove_with_options(&go_done.id, true).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pause_interrupts_slow_probe_and_resumes_cleanly_without_stale_overwrite() {
+        let dir = tempdir().unwrap();
+        let payload: Vec<u8> = (0..(512 * 1024))
+            .map(|i| ((i * 19 + (i >> 6)) & 0xff) as u8)
+            .collect();
+        let expected_sha = encode_hex(&Sha256::digest(&payload));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let slow_first = Arc::new(AtomicBool::new(true));
+        let slow_flag = Arc::clone(&slow_first);
+        let data = Arc::new(payload);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let sf = Arc::clone(&slow_flag);
+                let bytes = Arc::clone(&data);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf)
+                        .await
+                        .unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let method = first_line.split_whitespace().next().unwrap_or("GET");
+
+                    if sf.load(Ordering::Relaxed) {
+                        // Simulate slow probe/connect on first run before user hits Pause -> Resume quickly.
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+
+                    if method == "HEAD" {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nETag: \"slow-1\"\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bytes.len()
+                        );
+                        let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, hdr.as_bytes()).await;
+                        return;
+                    }
+
+                    let range_hdr = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .and_then(|l| l.split_once(':'))
+                        .map(|(_, v)| v.trim().to_string());
+                    if let Some(r) = range_hdr.as_deref().and_then(|s| s.strip_prefix("bytes=")) {
+                        if let Some((s_str, e_str)) = r.split_once('-') {
+                            let start: usize = s_str.parse().unwrap_or(0);
+                            let end: usize = e_str
+                                .parse::<usize>()
+                                .unwrap_or(bytes.len() - 1)
+                                .min(bytes.len() - 1);
+                            let slice = &bytes[start..=end];
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nETag: \"slow-1\"\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                bytes.len(),
+                                slice.len()
+                            );
+                            let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, hdr.as_bytes()).await;
+                            let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, slice).await;
+                            return;
+                        }
+                    }
+
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    );
+                    let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, hdr.as_bytes()).await;
+                    let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, &bytes).await;
+                });
+            }
+        });
+
+        let engine = DownloadEngine::open(EngineConfig {
+            db_path: dir.path().join("state-pause.sqlite"),
+            ram_cache_bytes: 256 * 1024,
+            segment_flush_bytes: 64 * 1024,
+            min_split_bytes: 128 * 1024,
+            global_limit_bps: None,
+        })
+        .unwrap();
+
+        let snap = engine
+            .enqueue(DownloadRequest {
+                url: format!("http://127.0.0.1:{}/pause-test.bin", addr.port()),
+                save_dir: dir.path().to_path_buf(),
+                connections: 4,
+                expected_sha256: Some(expected_sha.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Pause immediately while probing/connecting on slow socket.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        engine.pause(&snap.id).await.unwrap();
+        let paused = engine.get_snapshot(&snap.id).await.unwrap();
+        assert_eq!(paused.status, DownloadStatus::Paused);
+
+        // Resume shortly afterward and verify slow generation #1 does NOT revert gen #2 back to Paused.
+        slow_first.store(false, Ordering::Relaxed);
+        engine.resume(&snap.id).await.unwrap();
+        let done = engine.wait_until_settled(&snap.id).await.unwrap();
+        assert_eq!(done.status, DownloadStatus::Completed);
+        assert_eq!(done.sha256.as_deref(), Some(expected_sha.as_str()));
     }
 }
