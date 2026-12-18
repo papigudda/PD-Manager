@@ -1,0 +1,17 @@
+{
+  "name": "pd-manager-extension",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "tsc --noEmit && vite build"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.295",
+    "typescript": "^5.8.2",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2"
+  }
+}

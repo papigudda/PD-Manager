@@ -1,0 +1,1 @@
+function e(e){try{chrome.runtime.sendMessage({type:`pd_hold_key_state`,alt:e.altKey,ctrl:e.ctrlKey,shift:e.shiftKey})}catch{}}window.addEventListener(`keydown`,e,{passive:!0,capture:!0}),window.addEventListener(`keyup`,e,{passive:!0,capture:!0}),window.addEventListener(`mousedown`,e,{passive:!0,capture:!0});

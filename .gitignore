@@ -1,0 +1,22 @@
+# Build artifacts & local dev caches
+/target/
+**/node_modules/
+ui-prototype/dist/
+
+# Runtime state, partial files & secrets
+*.pdpart
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log
+*.pem
+*.key
+.env
+.env.*
+bridge-token.txt
+settings.json
+
+# OS / Editor junk
+.requirements/
+.DS_Store
+Thumbs.db

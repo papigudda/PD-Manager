@@ -1,0 +1,12 @@
+[package]
+name = "pd-setup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pd-setup"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_UI_WindowsAndMessaging"] }

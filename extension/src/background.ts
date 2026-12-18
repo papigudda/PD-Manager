@@ -1,0 +1,407 @@
+import {
+  bridgeListTasks,
+  ensureConnectedBridge,
+  loadPrefs,
+  type BridgeConfig,
+} from './bridgeClient';
+import {
+  isHoldKeyPressed,
+  type ModifierState,
+  RequestHeaderCache,
+  shouldInterceptDownload,
+} from './headerCache';
+
+export interface CaptureSession {
+  captureId: string;
+  chromeDownloadId?: number;
+  url: string;
+  originPageUrl?: string;
+  filename?: string;
+  totalBytes?: number;
+  headers: Record<string, string>;
+  createdAtMs: number;
+}
+
+interface PopupWindowRecord {
+  captureId?: string;
+  taskId?: string;
+  chromeDownloadId?: number;
+  committed: boolean;
+}
+
+const CAPTURES_KEY = 'pdCaptures';
+const WINDOWS_KEY = 'pdPopupWindows';
+const MENU_DOWNLOAD_ID = 'pd-download-with-manager';
+
+const headerCache = new RequestHeaderCache(60_000, 300);
+let modState: ModifierState = { alt: false, ctrl: false, shift: false };
+
+async function saveCapture(session: CaptureSession): Promise<void> {
+  const stored = await chrome.storage.session.get(CAPTURES_KEY);
+  const map = (stored[CAPTURES_KEY] as Record<string, CaptureSession> | undefined) ?? {};
+  map[session.captureId] = session;
+  await chrome.storage.session.set({ [CAPTURES_KEY]: map });
+}
+
+async function getCapture(captureId: string): Promise<CaptureSession | undefined> {
+  const stored = await chrome.storage.session.get(CAPTURES_KEY);
+  const map = (stored[CAPTURES_KEY] as Record<string, CaptureSession> | undefined) ?? {};
+  return map[captureId];
+}
+
+async function removeCapture(captureId: string): Promise<void> {
+  const stored = await chrome.storage.session.get(CAPTURES_KEY);
+  const map = (stored[CAPTURES_KEY] as Record<string, CaptureSession> | undefined) ?? {};
+  delete map[captureId];
+  await chrome.storage.session.set({ [CAPTURES_KEY]: map });
+}
+
+async function setWindowRecord(winId: number, rec: PopupWindowRecord): Promise<void> {
+  const stored = await chrome.storage.session.get(WINDOWS_KEY);
+  const map = (stored[WINDOWS_KEY] as Record<string, PopupWindowRecord> | undefined) ?? {};
+  map[String(winId)] = rec;
+  await chrome.storage.session.set({ [WINDOWS_KEY]: map });
+}
+
+async function getWindowRecordByCapture(
+  captureId: string,
+): Promise<[string, PopupWindowRecord] | undefined> {
+  const stored = await chrome.storage.session.get(WINDOWS_KEY);
+  const map = (stored[WINDOWS_KEY] as Record<string, PopupWindowRecord> | undefined) ?? {};
+  return Object.entries(map).find(([, r]) => r.captureId === captureId);
+}
+
+async function popWindowRecord(winId: number): Promise<PopupWindowRecord | undefined> {
+  const stored = await chrome.storage.session.get(WINDOWS_KEY);
+  const map = (stored[WINDOWS_KEY] as Record<string, PopupWindowRecord> | undefined) ?? {};
+  const rec = map[String(winId)];
+  if (rec) {
+    delete map[String(winId)];
+    await chrome.storage.session.set({ [WINDOWS_KEY]: map });
+  }
+  return rec;
+}
+
+function registerContextMenus() {
+  try {
+    chrome.contextMenus.removeAll(() => {
+      chrome.contextMenus.create({
+        id: MENU_DOWNLOAD_ID,
+        title: 'Download with PD Manager',
+        contexts: ['link', 'video', 'audio'],
+      });
+    });
+  } catch {
+    // Ignore contextMenu duplicate edge cases
+  }
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  registerContextMenus();
+});
+chrome.runtime.onStartup.addListener(() => {
+  registerContextMenus();
+});
+registerContextMenus();
+
+async function attachCookiesIfMissing(
+  targetUrl: string,
+  headers: Record<string, string>,
+): Promise<Record<string, string>> {
+  if (headers.Cookie || headers.cookie) {
+    return headers;
+  }
+  try {
+    const cookies = await chrome.cookies.getAll({ url: targetUrl });
+    if (cookies.length > 0) {
+      headers.Cookie = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+    }
+  } catch {
+    // cookies API may be unavailable on special schemes
+  }
+  return headers;
+}
+
+chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (info.menuItemId !== MENU_DOWNLOAD_ID) return;
+  const targetUrl = info.linkUrl || info.srcUrl;
+  if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) return;
+  void (async () => {
+    const hdrs = await attachCookiesIfMissing(targetUrl, headerCache.get(targetUrl));
+    await openCapturePopupWindow({
+      url: targetUrl,
+      originPageUrl: info.pageUrl || tab?.url,
+      headers: hdrs,
+    });
+  })();
+});
+
+chrome.webRequest.onBeforeSendHeaders.addListener(
+  (details) => {
+    if (details.requestHeaders && /^https?:\/\//i.test(details.url)) {
+      headerCache.record(details.url, details.requestHeaders);
+    }
+    return undefined;
+  },
+  { urls: ['<all_urls>'] },
+  ['requestHeaders', 'extraHeaders'],
+);
+
+chrome.downloads.onCreated.addListener((item) => {
+  void handleDownloadCreated(item);
+});
+
+chrome.windows.onRemoved.addListener((winId) => {
+  void (async () => {
+    const rec = await popWindowRecord(winId);
+    if (!rec) return;
+    if (!rec.committed && typeof rec.chromeDownloadId === 'number') {
+      // Capture dialog closed before starting download: cleanly discard Chrome stub
+      try {
+        await chrome.downloads.cancel(rec.chromeDownloadId);
+        await chrome.downloads.erase({ id: rec.chromeDownloadId });
+      } catch {
+        // Ignore already finished/cancelled
+      }
+    }
+    if (rec.captureId) {
+      await removeCapture(rec.captureId);
+    }
+    // Note: if rec.committed is true, the download is owned by pd-manager.exe
+    // in the system tray and keeps downloading smoothly even after popup closes!
+  })();
+});
+
+async function openCapturePopupWindow(params: {
+  url: string;
+  originPageUrl?: string;
+  filename?: string;
+  totalBytes?: number;
+  headers: Record<string, string>;
+  chromeDownloadId?: number;
+}): Promise<void> {
+  const captureId = `cap-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const session: CaptureSession = {
+    captureId,
+    chromeDownloadId: params.chromeDownloadId,
+    url: params.url,
+    originPageUrl: params.originPageUrl,
+    filename: params.filename,
+    totalBytes: params.totalBytes,
+    headers: params.headers,
+    createdAtMs: Date.now(),
+  };
+  await saveCapture(session);
+
+  const popupUrl = chrome.runtime.getURL(`capture.html?captureId=${encodeURIComponent(captureId)}`);
+  const win = await chrome.windows.create({
+    url: popupUrl,
+    type: 'popup',
+    width: 924,
+    height: 604,
+    focused: true,
+  });
+  if (win?.id !== undefined) {
+    await setWindowRecord(win.id, {
+      captureId,
+      chromeDownloadId: params.chromeDownloadId,
+      committed: false,
+    });
+  }
+}
+
+async function openTaskPopupWindow(taskId: string): Promise<void> {
+  const popupUrl = chrome.runtime.getURL(`capture.html?taskId=${encodeURIComponent(taskId)}`);
+  const win = await chrome.windows.create({
+    url: popupUrl,
+    type: 'popup',
+    width: 924,
+    height: 604,
+    focused: true,
+  });
+  if (win?.id !== undefined) {
+    await setWindowRecord(win.id, {
+      taskId,
+      committed: true,
+    });
+  }
+}
+
+async function handleDownloadCreated(item: chrome.downloads.DownloadItem): Promise<void> {
+  const prefs = await loadPrefs();
+  const targetUrl = item.finalUrl || item.url;
+  const holdPressed = isHoldKeyPressed(prefs.holdKeyBypass, modState);
+  const shouldCapture = shouldInterceptDownload(
+    targetUrl,
+    item.filename || '',
+    item.totalBytes ?? item.fileSize ?? -1,
+    prefs,
+    holdPressed,
+  );
+
+  if (!shouldCapture) return;
+
+  try {
+    await chrome.downloads.pause(item.id);
+  } catch {
+    // Some streams complete immediately or cannot pause
+  }
+
+  try {
+    await ensureConnectedBridge(prefs);
+  } catch {
+    // Desktop app & Native Host unavailable -> seamlessly resume native browser download
+    try {
+      await chrome.downloads.resume(item.id);
+    } catch {
+      // Ignore
+    }
+    return;
+  }
+
+  const capturedHeaders = await attachCookiesIfMissing(targetUrl, headerCache.get(targetUrl));
+  if (item.referrer && !capturedHeaders.Referer) {
+    capturedHeaders.Referer = item.referrer;
+  }
+
+  const baseName = item.filename ? item.filename.split(/[\\/]/).pop() : undefined;
+  await openCapturePopupWindow({
+    url: targetUrl,
+    originPageUrl: item.referrer || undefined,
+    filename: baseName,
+    totalBytes: item.totalBytes > 0 ? item.totalBytes : undefined,
+    headers: capturedHeaders,
+    chromeDownloadId: item.id,
+  });
+}
+
+async function refreshActionBadge(cfg: BridgeConfig): Promise<void> {
+  try {
+    const tasks = await bridgeListTasks(cfg);
+    const active = tasks.filter(
+      (t) => t.status === 'downloading' || t.status === 'probing',
+    ).length;
+    await chrome.action.setBadgeText({ text: active > 0 ? String(active) : '' });
+    if (active > 0) {
+      await chrome.action.setBadgeBackgroundColor({ color: '#2563EB' });
+    }
+  } catch {
+    // ignore offline badge refresh
+  }
+}
+
+setInterval(() => {
+  void loadPrefs()
+    .then((p) => (p.bridgeToken ? refreshActionBadge({ port: p.bridgePort, token: p.bridgeToken }) : undefined))
+    .catch(() => {});
+}, 2500);
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type === 'pd_hold_key_state') {
+    modState = {
+      alt: Boolean(message.alt),
+      ctrl: Boolean(message.ctrl),
+      shift: Boolean(message.shift),
+    };
+    return false;
+  }
+
+  if (message?.type === 'pd_ensure_bridge') {
+    void loadPrefs()
+      .then((prefs) => ensureConnectedBridge(prefs))
+      .then(async (cfg) => {
+        await refreshActionBadge(cfg);
+        sendResponse({ ok: true, config: cfg });
+      })
+      .catch((err: unknown) => sendResponse({ ok: false, error: String(err) }));
+    return true;
+  }
+
+  if (message?.type === 'pd_get_capture_session') {
+    const captureId = String(message.captureId ?? '');
+    void (async () => {
+      try {
+        const prefs = await loadPrefs();
+        const cfg = await ensureConnectedBridge(prefs);
+        const session = captureId ? await getCapture(captureId) : undefined;
+        sendResponse({ ok: true, config: cfg, session });
+      } catch (err) {
+        sendResponse({ ok: false, error: String(err) });
+      }
+    })();
+    return true;
+  }
+
+  if (message?.type === 'pd_commit_chrome_handoff') {
+    const captureId = String(message.captureId ?? '');
+    const taskId = typeof message.taskId === 'string' ? message.taskId : undefined;
+    void (async () => {
+      const entry = await getWindowRecordByCapture(captureId);
+      if (entry) {
+        const [winKey, rec] = entry;
+        rec.committed = true;
+        rec.taskId = taskId;
+        await setWindowRecord(Number(winKey), rec);
+        if (typeof rec.chromeDownloadId === 'number') {
+          try {
+            await chrome.downloads.cancel(rec.chromeDownloadId);
+            await chrome.downloads.erase({ id: rec.chromeDownloadId });
+          } catch {
+            // ignore
+          }
+        }
+      }
+      sendResponse({ ok: true });
+    })();
+    return true;
+  }
+
+  if (message?.type === 'pd_cancel_chrome_handoff') {
+    const captureId = String(message.captureId ?? '');
+    const fallbackBrowser = Boolean(message.useBrowserFallback);
+    void (async () => {
+      const entry = await getWindowRecordByCapture(captureId);
+      if (entry) {
+        const [winKey, rec] = entry;
+        rec.committed = fallbackBrowser;
+        await setWindowRecord(Number(winKey), rec);
+        if (typeof rec.chromeDownloadId === 'number') {
+          try {
+            if (fallbackBrowser) {
+              await chrome.downloads.resume(rec.chromeDownloadId);
+            } else {
+              await chrome.downloads.cancel(rec.chromeDownloadId);
+              await chrome.downloads.erase({ id: rec.chromeDownloadId });
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+      await removeCapture(captureId);
+      sendResponse({ ok: true });
+    })();
+    return true;
+  }
+
+  if (message?.type === 'pd_open_task_popup') {
+    const taskId = String(message.taskId ?? '');
+    void openTaskPopupWindow(taskId)
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: String(err) }));
+    return true;
+  }
+
+  if (message?.type === 'pd_open_capture_url') {
+    const url = String(message.url ?? '');
+    void openCapturePopupWindow({
+      url,
+      headers: headerCache.get(url),
+    })
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: String(err) }));
+    return true;
+  }
+
+  return false;
+});

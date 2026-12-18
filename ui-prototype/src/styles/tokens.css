@@ -1,0 +1,58 @@
+/* ==========================================================================
+   NATIVE DESIGN TOKENS (LIGHT & OBSIDIAN DARK)
+   Zero gradients, zero pastel blurs, zero puffy shadows. Pure 1px hairlines.
+   ========================================================================== */
+:root {
+  --bg-workspace: #ffffff;
+  --bg-sidebar: #f6f6f7;
+  --bg-toolbar: #fafafb;
+  --bg-hover: #f1f1f3;
+  --bg-selected: #eff6ff;
+  --bg-input: #ffffff;
+  --bg-pill: #f4f4f5;
+  --bg-track: #e4e4e7;
+  --border-hairline: #e4e4e7;
+  --border-strong: #d4d4d8;
+  --text-primary: #18181b;
+  --text-secondary: #52525b;
+  --text-muted: #71717a;
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-subtle: rgba(37, 99, 235, 0.1);
+  --sem-verified: #15803d;
+  --sem-verified-bg: #f0fdf4;
+  --sem-warn: #b45309;
+  --sem-warn-bg: #fffbeb;
+  --sem-error: #b91c1c;
+  --sem-error-bg: #fef2f2;
+  --row-height: 36px;
+}
+
+[data-theme='dark'] {
+  --bg-workspace: #111214;
+  --bg-sidebar: #16181b;
+  --bg-toolbar: #141619;
+  --bg-hover: #1d2025;
+  --bg-selected: rgba(37, 99, 235, 0.16);
+  --bg-input: #111214;
+  --bg-pill: #1e2025;
+  --bg-track: #272a30;
+  --border-hairline: #272a30;
+  --border-strong: #363a42;
+  --text-primary: #f4f4f5;
+  --text-secondary: #a1a1aa;
+  --text-muted: #71717a;
+  --accent: #3b82f6;
+  --accent-hover: #2563eb;
+  --accent-subtle: rgba(59, 130, 246, 0.16);
+  --sem-verified: #4ade80;
+  --sem-verified-bg: rgba(21, 128, 61, 0.16);
+  --sem-warn: #fbbf24;
+  --sem-warn-bg: rgba(180, 83, 9, 0.18);
+  --sem-error: #f87171;
+  --sem-error-bg: rgba(185, 28, 28, 0.18);
+}
+
+[data-density='standard'] {
+  --row-height: 44px;
+}
