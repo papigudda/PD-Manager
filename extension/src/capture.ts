@@ -1621,6 +1621,28 @@ function render() {
   bindEvents();
 }
 
+async function resolveBridgeFromBackground(): Promise<BridgeConfig> {
+  try {
+    const res = await new Promise<{ ok?: boolean; config?: BridgeConfig } | undefined>(
+      (resolve) => {
+        chrome.runtime.sendMessage({ type: 'pd_ensure_bridge' }, (reply) => {
+          if (chrome.runtime.lastError) {
+            resolve(undefined);
+            return;
+          }
+          resolve(reply as { ok?: boolean; config?: BridgeConfig } | undefined);
+        });
+      },
+    );
+    if (res?.ok && res.config) {
+      return res.config;
+    }
+  } catch {
+    // Fallback to direct bridge connection
+  }
+  return ensureConnectedBridge();
+}
+
 async function init() {
   const params = new URLSearchParams(window.location.search);
   state.captureId = params.get('captureId') ?? '';
@@ -1630,7 +1652,7 @@ async function init() {
     state.viewState = 'progress';
     render();
     try {
-      state.cfg = await ensureConnectedBridge();
+      state.cfg = await resolveBridgeFromBackground();
       state.appSettings = await bridgeGetSettings(state.cfg);
       state.theme = state.appSettings.dark_theme ? 'dark' : 'light';
       state.speedCapMBs = state.appSettings.global_limit_bps

@@ -6,7 +6,7 @@ mod time_util;
 mod widgets;
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -18,8 +18,8 @@ use iced::widget::{
 use iced::{window, Alignment, Element, Length, Subscription, Task, Theme};
 use pd_bridge::{load_or_create_token, start_bridge_server, BridgeState};
 use pd_core::{
-    AppSettings, DownloadEngine, DownloadRequest, DownloadSnapshot, DownloadStatus, EngineConfig,
-    OnCompleteAction, SegmentState,
+    try_acquire_named_mutex, AppSettings, DownloadEngine, DownloadRequest, DownloadSnapshot,
+    DownloadStatus, EngineConfig, MutexAcquire, OnCompleteAction, SegmentState, GUI_INSTANCE_MUTEX,
 };
 use tokio::sync::mpsc;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
@@ -102,17 +102,40 @@ fn popout_window_settings() -> window::Settings {
 
 fn wake_existing_instance(port: u16, token: &str, start_in_background: bool) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(180)) else {
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(400)) else {
         return false;
     };
-    if !start_in_background {
-        let req = format!(
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+
+    let req = if start_in_background {
+        format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
+    } else {
+        format!(
             "POST /api/ui/show-main HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        );
-        let _ = stream.write_all(req.as_bytes());
-        let _ = stream.flush();
+        )
+    };
+    if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
+        return false;
     }
-    true
+
+    let mut resp_buf = [0u8; 1024];
+    let mut total = 0usize;
+    while total < resp_buf.len() {
+        match stream.read(&mut resp_buf[total..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => total += n,
+        }
+    }
+    if total == 0 {
+        return false;
+    }
+    let resp = String::from_utf8_lossy(&resp_buf[..total]);
+    if start_in_background {
+        resp.contains("pd-manager")
+    } else {
+        resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200")
+    }
 }
 
 pub fn main() -> iced::Result {
@@ -127,9 +150,20 @@ pub fn main() -> iced::Result {
         .unwrap_or_else(|_| "pd_local_fallback_token_0001".into());
     let bridge_port = app_settings.bridge_port;
 
-    if wake_existing_instance(bridge_port, &token, start_in_background) {
-        return Ok(());
-    }
+    let _instance_guard = match try_acquire_named_mutex(GUI_INSTANCE_MUTEX) {
+        MutexAcquire::Acquired(guard) => guard,
+        MutexAcquire::AlreadyExists => {
+            if !start_in_background {
+                for _ in 0..25 {
+                    if wake_existing_instance(bridge_port, &token, false) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+            }
+            return Ok(());
+        }
+    };
 
     if !data_dir.join("com.pdmanager.host.json").exists() {
         let _ = register_native_messaging_host(&data_dir, None);
@@ -159,13 +193,24 @@ pub fn main() -> iced::Result {
     let bridge_token = token.clone();
     let bridge_save = save_dir.clone();
     let bridge_settings_path = settings_path.clone();
-    runtime.spawn(async move {
+    let bridge_bind_res = runtime.block_on(async move {
         let mut state = BridgeState::new(bridge_engine, bridge_token, bridge_save);
         state.settings_path = Some(bridge_settings_path);
         state.bridge_port = bridge_port;
         state.show_main_tx = Some(show_main_tx);
-        let _ = start_bridge_server(state, bridge_port).await;
+        start_bridge_server(state, bridge_port).await
     });
+    let initial_toast = match bridge_bind_res {
+        Ok(_) => None,
+        Err(err) => {
+            if err.kind() == std::io::ErrorKind::AddrInUse
+                && wake_existing_instance(bridge_port, &token, start_in_background)
+            {
+                return Ok(());
+            }
+            Some(format!("Bridge port {bridge_port} unavailable: {err}"))
+        }
+    };
 
     iced::daemon(
         move || {
@@ -181,6 +226,7 @@ pub fn main() -> iced::Result {
                 token.clone(),
                 rx,
                 start_in_background,
+                initial_toast.clone(),
             )
         },
         PdGuiApp::update,
@@ -413,6 +459,11 @@ pub(crate) enum Message {
 }
 
 impl PdGuiApp {
+    fn shutdown(&mut self) -> Task<Message> {
+        self.tray = None;
+        iced::exit()
+    }
+
     fn new(
         engine: Arc<DownloadEngine>,
         data_dir: PathBuf,
@@ -420,6 +471,7 @@ impl PdGuiApp {
         bridge_token: String,
         show_main_rx: mpsc::UnboundedReceiver<()>,
         start_in_background: bool,
+        initial_toast: Option<String>,
     ) -> (Self, Task<Message>) {
         let tray = init_tray();
         let tray_ready = tray.is_some();
@@ -474,7 +526,7 @@ impl PdGuiApp {
             scheduled_run_active: false,
             pending_completion_countdown: None,
             last_power_tick_epoch: now.epoch_secs,
-            status_toast: None,
+            status_toast: initial_toast,
         };
         let load = Task::perform(
             async move { engine.list_snapshots().await },
@@ -1221,7 +1273,7 @@ impl PdGuiApp {
                         self.status_toast = Some("PD Manager running in background tray".into());
                         return window::close(wid);
                     }
-                    return iced::exit();
+                    return self.shutdown();
                 }
                 if self.popup_windows.remove(&wid).is_some() {
                     return window::close(wid);
@@ -1285,16 +1337,25 @@ impl PdGuiApp {
                 _ => {}
             }
         }
+        let mut quit_requested = false;
+        let mut pause_all_requested = false;
         if let Some(tray) = &self.tray {
             while let Ok(ev) = MenuEvent::receiver().try_recv() {
                 if ev.id == tray.quit_id {
-                    return iced::exit();
+                    quit_requested = true;
+                    break;
                 } else if ev.id == tray.pause_all_id {
-                    return self.update(Message::PauseAll);
+                    pause_all_requested = true;
                 } else if ev.id == tray.show_id {
                     wake_main = true;
                 }
             }
+        }
+        if quit_requested {
+            return self.shutdown();
+        }
+        if pause_all_requested {
+            return self.update(Message::PauseAll);
         }
         if wake_main {
             let show_task = self.update(Message::ShowMainWindow);
@@ -1315,7 +1376,7 @@ impl PdGuiApp {
                 if rem <= 1 {
                     self.pending_completion_countdown = None;
                     if action == OnCompleteAction::ExitApp {
-                        return iced::exit();
+                        return self.shutdown();
                     }
                     trigger_os_completion_action(action);
                 } else {

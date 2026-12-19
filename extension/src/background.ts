@@ -5,6 +5,7 @@ import {
   type BridgeConfig,
 } from './bridgeClient';
 import {
+  isFreshCreatedDownload,
   isHoldKeyPressed,
   type ModifierState,
   RequestHeaderCache,
@@ -31,10 +32,27 @@ interface PopupWindowRecord {
 
 const CAPTURES_KEY = 'pdCaptures';
 const WINDOWS_KEY = 'pdPopupWindows';
+const SEEN_DOWNLOADS_KEY = 'pdSeenDownloadIds';
+const MAX_SEEN_DOWNLOAD_IDS = 250;
 const MENU_DOWNLOAD_ID = 'pd-download-with-manager';
 
 const headerCache = new RequestHeaderCache(60_000, 300);
+const seenDownloadIds = new Set<number>();
 let modState: ModifierState = { alt: false, ctrl: false, shift: false };
+
+async function markDownloadSeenIfNew(downloadId: number): Promise<boolean> {
+  const stored = await chrome.storage.session.get(SEEN_DOWNLOADS_KEY);
+  const existing = (stored[SEEN_DOWNLOADS_KEY] as number[] | undefined) ?? [];
+  if (existing.includes(downloadId)) {
+    return false;
+  }
+  const updated = [...existing, downloadId];
+  if (updated.length > MAX_SEEN_DOWNLOAD_IDS) {
+    updated.splice(0, updated.length - MAX_SEEN_DOWNLOAD_IDS);
+  }
+  await chrome.storage.session.set({ [SEEN_DOWNLOADS_KEY]: updated });
+  return true;
+}
 
 async function saveCapture(session: CaptureSession): Promise<void> {
   const stored = await chrome.storage.session.get(CAPTURES_KEY);
@@ -69,6 +87,14 @@ async function getWindowRecordByCapture(
   const stored = await chrome.storage.session.get(WINDOWS_KEY);
   const map = (stored[WINDOWS_KEY] as Record<string, PopupWindowRecord> | undefined) ?? {};
   return Object.entries(map).find(([, r]) => r.captureId === captureId);
+}
+
+async function getWindowRecordByChromeDownloadId(
+  chromeDownloadId: number,
+): Promise<[string, PopupWindowRecord] | undefined> {
+  const stored = await chrome.storage.session.get(WINDOWS_KEY);
+  const map = (stored[WINDOWS_KEY] as Record<string, PopupWindowRecord> | undefined) ?? {};
+  return Object.entries(map).find(([, r]) => r.chromeDownloadId === chromeDownloadId);
 }
 
 async function popWindowRecord(winId: number): Promise<PopupWindowRecord | undefined> {
@@ -180,6 +206,19 @@ async function openCapturePopupWindow(params: {
   headers: Record<string, string>;
   chromeDownloadId?: number;
 }): Promise<void> {
+  if (typeof params.chromeDownloadId === 'number') {
+    const existingWin = await getWindowRecordByChromeDownloadId(params.chromeDownloadId);
+    if (existingWin) {
+      const existingWinId = Number(existingWin[0]);
+      try {
+        await chrome.windows.update(existingWinId, { focused: true });
+        return;
+      } catch {
+        await popWindowRecord(existingWinId);
+      }
+    }
+  }
+
   const captureId = `cap-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const session: CaptureSession = {
     captureId,
@@ -228,6 +267,21 @@ async function openTaskPopupWindow(taskId: string): Promise<void> {
 }
 
 async function handleDownloadCreated(item: chrome.downloads.DownloadItem): Promise<void> {
+  if (!isFreshCreatedDownload(item, Date.now(), chrome.runtime.id)) {
+    return;
+  }
+  if (seenDownloadIds.has(item.id)) {
+    return;
+  }
+  seenDownloadIds.add(item.id);
+  if (seenDownloadIds.size > MAX_SEEN_DOWNLOAD_IDS) {
+    const oldest = seenDownloadIds.values().next().value;
+    if (oldest !== undefined) seenDownloadIds.delete(oldest);
+  }
+  if (!(await markDownloadSeenIfNew(item.id))) {
+    return;
+  }
+
   const prefs = await loadPrefs();
   const targetUrl = item.finalUrl || item.url;
   const holdPressed = isHoldKeyPressed(prefs.holdKeyBypass, modState);

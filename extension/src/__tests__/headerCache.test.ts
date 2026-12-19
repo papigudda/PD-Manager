@@ -1,7 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { ensureConnectedBridge } from '../bridgeClient';
 import {
   DEFAULT_PREFS,
+  MAX_NEW_DOWNLOAD_AGE_MS,
   RequestHeaderCache,
+  isFreshCreatedDownload,
   isHoldKeyPressed,
   shouldInterceptDownload,
 } from '../headerCache';
@@ -91,5 +94,104 @@ describe('shouldInterceptDownload', () => {
     expect(isHoldKeyPressed('Shift', { alt: true, ctrl: true, shift: false })).toBe(false);
     expect(isHoldKeyPressed('Alt', true)).toBe(true);
     expect(isHoldKeyPressed('Alt', false)).toBe(false);
+  });
+
+  it('rejects historical/completed/paused startup download replays and accepts fresh downloads', () => {
+    const now = Date.UTC(2026, 11, 19, 12, 0, 0);
+    const freshStart = new Date(now - 500).toISOString();
+    const staleStart = new Date(now - MAX_NEW_DOWNLOAD_AGE_MS - 1000).toISOString();
+
+    expect(
+      isFreshCreatedDownload(
+        { id: 1, state: 'in_progress', paused: false, startTime: freshStart },
+        now,
+        'ext-self',
+      ),
+    ).toBe(true);
+
+    // Completed or interrupted items replayed from Chrome history on startup
+    expect(
+      isFreshCreatedDownload(
+        { id: 2, state: 'complete', paused: false, startTime: freshStart },
+        now,
+      ),
+    ).toBe(false);
+    expect(
+      isFreshCreatedDownload(
+        { id: 3, state: 'interrupted', paused: false, startTime: freshStart },
+        now,
+      ),
+    ).toBe(false);
+    expect(
+      isFreshCreatedDownload(
+        { id: 4, state: 'in_progress', paused: false, startTime: freshStart, endTime: freshStart },
+        now,
+      ),
+    ).toBe(false);
+
+    // Restored paused downloads and stale historical startTimes
+    expect(
+      isFreshCreatedDownload(
+        { id: 5, state: 'in_progress', paused: true, startTime: freshStart },
+        now,
+      ),
+    ).toBe(false);
+    expect(
+      isFreshCreatedDownload(
+        { id: 6, state: 'in_progress', paused: false, startTime: staleStart },
+        now,
+      ),
+    ).toBe(false);
+
+    // Extension-self-initiated download ignored
+    expect(
+      isFreshCreatedDownload(
+        { id: 7, state: 'in_progress', paused: false, startTime: freshStart, byExtensionId: 'ext-self' },
+        now,
+        'ext-self',
+      ),
+    ).toBe(false);
+  });
+});
+
+describe('ensureConnectedBridge', () => {
+  it('deduplicates concurrent native-host handshakes into a single request', async () => {
+    const sendNativeMessage = vi.fn((_host, _msg, cb: (resp: unknown) => void) => {
+      setTimeout(() => {
+        cb({ type: 'bridge_config', port: 17420, token: 'tok_dedup' });
+      }, 15);
+    });
+    const fetchMock = vi.fn(async () => ({ ok: true }));
+
+    vi.stubGlobal('chrome', {
+      storage: {
+        local: {
+          get: vi.fn(async () => ({ pdPrefs: { ...DEFAULT_PREFS, bridgeToken: '' } })),
+          set: vi.fn(async () => undefined),
+        },
+      },
+      runtime: {
+        lastError: undefined,
+        sendNativeMessage,
+      },
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const results = await Promise.all([
+        ensureConnectedBridge(),
+        ensureConnectedBridge(),
+        ensureConnectedBridge(),
+        ensureConnectedBridge(),
+        ensureConnectedBridge(),
+      ]);
+      expect(sendNativeMessage).toHaveBeenCalledTimes(1);
+      expect(results).toHaveLength(5);
+      for (const r of results) {
+        expect(r).toEqual({ port: 17420, token: 'tok_dedup' });
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -127,12 +127,9 @@ async function isBridgeAuthValid(port: number, token: string): Promise<boolean> 
   }
 }
 
-/**
- * Ensures PD Manager desktop daemon is running and extension holds a valid localhost Bearer token.
- * Uses Chrome Native Messaging (`com.pdmanager.host`) to auto-start `pd-manager.exe --background`
- * and pair `{ port, token }` automatically with zero manual configuration.
- */
-export async function ensureConnectedBridge(prefs?: ExtensionPrefs): Promise<BridgeConfig> {
+let inflightBridgeConnect: Promise<BridgeConfig> | null = null;
+
+async function connectBridgeInternal(prefs?: ExtensionPrefs): Promise<BridgeConfig> {
   const p = prefs ?? (await loadPrefs());
   if (p.bridgeToken && (await isBridgeAuthValid(p.bridgePort, p.bridgeToken))) {
     return { port: p.bridgePort, token: p.bridgeToken };
@@ -153,6 +150,22 @@ export async function ensureConnectedBridge(prefs?: ExtensionPrefs): Promise<Bri
     return cfg;
   }
   throw new Error('PD Manager bridge did not come online on 127.0.0.1:' + cfg.port);
+}
+
+/**
+ * Ensures PD Manager desktop daemon is running and extension holds a valid localhost Bearer token.
+ * Uses Chrome Native Messaging (`com.pdmanager.host`) to auto-start `pd-manager.exe --background`
+ * and pair `{ port, token }` automatically with zero manual configuration.
+ * Deduplicates concurrent calls so only one native host handshake runs at a time.
+ */
+export function ensureConnectedBridge(prefs?: ExtensionPrefs): Promise<BridgeConfig> {
+  if (inflightBridgeConnect) {
+    return inflightBridgeConnect;
+  }
+  inflightBridgeConnect = connectBridgeInternal(prefs).finally(() => {
+    inflightBridgeConnect = null;
+  });
+  return inflightBridgeConnect;
 }
 
 async function apiFetch<T>(

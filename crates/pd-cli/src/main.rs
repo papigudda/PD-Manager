@@ -9,8 +9,9 @@ use pd_bridge::{
     write_native_frame, BridgeCommand, BridgeReply, BridgeState,
 };
 use pd_core::{
-    build_http_client, extract_remote_zip_entry, inspect_remote_zip, AppSettings, BrowserProfile,
-    DownloadEngine, DownloadRequest, DownloadStatus, EngineConfig,
+    build_http_client, extract_remote_zip_entry, inspect_remote_zip, lock_named_mutex,
+    named_mutex_exists, AppSettings, BrowserProfile, DownloadEngine, DownloadRequest,
+    DownloadStatus, EngineConfig, BRIDGE_LAUNCHER_MUTEX, GUI_INSTANCE_MUTEX,
 };
 
 #[derive(Parser)]
@@ -384,6 +385,54 @@ fn spawn_detached_background(exe: &std::path::Path) -> bool {
         .is_ok()
 }
 
+fn ensure_desktop_bridge_running_locked(port: u16) -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let timeout = std::time::Duration::from_millis(150);
+    let _launcher_guard = lock_named_mutex(BRIDGE_LAUNCHER_MUTEX, 6000);
+
+    if std::net::TcpStream::connect_timeout(&addr, timeout).is_ok() {
+        return false;
+    }
+
+    let already_booting = named_mutex_exists(GUI_INSTANCE_MUTEX);
+    let mut spawned = false;
+
+    if !already_booting {
+        let mut candidates = Vec::new();
+        if let Ok(cur) = std::env::current_exe() {
+            if let Some(dir) = cur.parent() {
+                candidates.push(dir.join("pd-manager.exe"));
+            }
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(local)
+                    .join("Programs")
+                    .join("PDManager")
+                    .join("pd-manager.exe"),
+            );
+        }
+
+        for exe in candidates {
+            if exe.is_file() && spawn_detached_background(&exe) {
+                spawned = true;
+                break;
+            }
+        }
+        if !spawned {
+            return false;
+        }
+    }
+
+    for _ in 0..50 {
+        if std::net::TcpStream::connect_timeout(&addr, timeout).is_ok() {
+            return spawned;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    spawned
+}
+
 async fn ensure_desktop_bridge_running(port: u16) -> bool {
     if tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
@@ -392,34 +441,7 @@ async fn ensure_desktop_bridge_running(port: u16) -> bool {
         return false;
     }
 
-    let mut candidates = Vec::new();
-    if let Ok(cur) = std::env::current_exe() {
-        if let Some(dir) = cur.parent() {
-            candidates.push(dir.join("pd-manager.exe"));
-        }
-    }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        candidates.push(
-            PathBuf::from(local)
-                .join("Programs")
-                .join("PDManager")
-                .join("pd-manager.exe"),
-        );
-    }
-
-    for exe in candidates {
-        if exe.is_file() && spawn_detached_background(&exe) {
-            for _ in 0..50 {
-                if tokio::net::TcpStream::connect(("127.0.0.1", port))
-                    .await
-                    .is_ok()
-                {
-                    return true;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-            return true;
-        }
-    }
-    false
+    tokio::task::spawn_blocking(move || ensure_desktop_bridge_running_locked(port))
+        .await
+        .unwrap_or(false)
 }

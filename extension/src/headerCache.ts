@@ -124,6 +124,47 @@ export class RequestHeaderCache {
   }
 }
 
+export const MAX_NEW_DOWNLOAD_AGE_MS = 60_000;
+
+export interface CreatedDownloadCandidate {
+  id?: number;
+  state?: string;
+  paused?: boolean;
+  startTime?: string;
+  endTime?: string;
+  byExtensionId?: string;
+}
+
+/**
+ * Filters out historical/completed/interrupted DownloadItems that Chrome replays
+ * via `downloads.onCreated` when restoring download history on browser startup.
+ */
+export function isFreshCreatedDownload(
+  item: CreatedDownloadCandidate,
+  nowMs = Date.now(),
+  selfExtensionId?: string,
+): boolean {
+  if (item.state && item.state !== 'in_progress') {
+    return false;
+  }
+  if (item.endTime) {
+    return false;
+  }
+  if (item.paused) {
+    return false;
+  }
+  if (selfExtensionId && item.byExtensionId === selfExtensionId) {
+    return false;
+  }
+  if (item.startTime) {
+    const startedMs = Date.parse(item.startTime);
+    if (Number.isFinite(startedMs) && nowMs - startedMs > MAX_NEW_DOWNLOAD_AGE_MS) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function isHoldKeyPressed(
   holdKeyBypass: ExtensionPrefs['holdKeyBypass'],
   mods: boolean | ModifierState,
