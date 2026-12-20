@@ -151,6 +151,36 @@ describe('shouldInterceptDownload', () => {
         'ext-self',
       ),
     ).toBe(false);
+
+    // Missing startTime or missing state must fail closed
+    expect(isFreshCreatedDownload({ id: 8, state: 'in_progress', paused: false }, now)).toBe(false);
+    expect(
+      isFreshCreatedDownload({ id: 9, paused: false, startTime: freshStart }, now),
+    ).toBe(false);
+
+    // Download created prior to browser startup timestamp is rejected
+    const startupAtMs = now + 5000;
+    expect(
+      isFreshCreatedDownload(
+        { id: 10, state: 'in_progress', paused: false, startTime: freshStart },
+        startupAtMs + 500,
+        'ext-self',
+        startupAtMs,
+      ),
+    ).toBe(false);
+    expect(
+      isFreshCreatedDownload(
+        {
+          id: 11,
+          state: 'in_progress',
+          paused: false,
+          startTime: new Date(startupAtMs + 100).toISOString(),
+        },
+        startupAtMs + 500,
+        'ext-self',
+        startupAtMs,
+      ),
+    ).toBe(true);
   });
 });
 

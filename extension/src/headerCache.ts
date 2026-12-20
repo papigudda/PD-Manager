@@ -124,7 +124,8 @@ export class RequestHeaderCache {
   }
 }
 
-export const MAX_NEW_DOWNLOAD_AGE_MS = 60_000;
+export const MAX_NEW_DOWNLOAD_AGE_MS = 30_000;
+export const STARTUP_CLOCK_SKEW_MS = 2_000;
 
 export interface CreatedDownloadCandidate {
   id?: number;
@@ -143,8 +144,9 @@ export function isFreshCreatedDownload(
   item: CreatedDownloadCandidate,
   nowMs = Date.now(),
   selfExtensionId?: string,
+  startupAtMs?: number,
 ): boolean {
-  if (item.state && item.state !== 'in_progress') {
+  if (item.state !== 'in_progress') {
     return false;
   }
   if (item.endTime) {
@@ -156,11 +158,22 @@ export function isFreshCreatedDownload(
   if (selfExtensionId && item.byExtensionId === selfExtensionId) {
     return false;
   }
-  if (item.startTime) {
-    const startedMs = Date.parse(item.startTime);
-    if (Number.isFinite(startedMs) && nowMs - startedMs > MAX_NEW_DOWNLOAD_AGE_MS) {
-      return false;
-    }
+  if (!item.startTime) {
+    return false;
+  }
+  const startedMs = Date.parse(item.startTime);
+  if (!Number.isFinite(startedMs)) {
+    return false;
+  }
+  if (nowMs - startedMs > MAX_NEW_DOWNLOAD_AGE_MS) {
+    return false;
+  }
+  if (
+    typeof startupAtMs === 'number' &&
+    Number.isFinite(startupAtMs) &&
+    startedMs < startupAtMs - STARTUP_CLOCK_SKEW_MS
+  ) {
+    return false;
   }
   return true;
 }

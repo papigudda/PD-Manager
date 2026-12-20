@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "PD Manager — Power Download Manager",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAoJ75hYsK+kXGlvWHr9vjgbRGBtzdDeElrgc6jKFE/u7zs0bZJ8R8NhSNF4mu98L3cTQPlZAJMoo92cYcUDByQE+SEUavFkKIAmnXvsv11IbN/urdvWwrXxpg3qaY039wy08pD0JZRYnQqC3tiBv/i8/TUv8ni3sM67s2RrRdM3ubzuVeJeXMOr1GT4/4x2A552S7cHh8pr9HgXCrgrNLhFo4hjaB6/bStujzma2YlCSeJUaWwL3o/m+0efRX0JvdEysjmTTG2mk8dgc0yhr9IyLkbCULxY2XAQoEMeiEd2YH/MyPAT8tILRxDWMbKHHuxswjKg2F62W+7t8vGLmseQIDAQAB",
   "description": "IDM-style Split Inspector popup & zero-telemetry multi-connection download handoff for PD Manager.",
   "permissions": [

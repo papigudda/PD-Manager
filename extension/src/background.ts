@@ -33,6 +33,7 @@ interface PopupWindowRecord {
 const CAPTURES_KEY = 'pdCaptures';
 const WINDOWS_KEY = 'pdPopupWindows';
 const SEEN_DOWNLOADS_KEY = 'pdSeenDownloadIds';
+const STARTUP_AT_KEY = 'pdStartupAtMs';
 const MAX_SEEN_DOWNLOAD_IDS = 250;
 const MENU_DOWNLOAD_ID = 'pd-download-with-manager';
 
@@ -122,11 +123,37 @@ function registerContextMenus() {
   }
 }
 
+async function cleanupOrphanedCapturePopups(): Promise<void> {
+  try {
+    const baseUrl = chrome.runtime.getURL('capture.html');
+    const tabs = await chrome.tabs.query({ url: `${baseUrl}*` });
+    const stored = await chrome.storage.session.get(CAPTURES_KEY);
+    const captures = (stored[CAPTURES_KEY] as Record<string, CaptureSession> | undefined) ?? {};
+    for (const tab of tabs) {
+      if (tab.id === undefined || !tab.url) continue;
+      try {
+        const parsed = new URL(tab.url);
+        const capId = parsed.searchParams.get('captureId');
+        if (capId && !captures[capId]) {
+          await chrome.tabs.remove(tab.id);
+        }
+      } catch {
+        // Ignore malformed extension tab URL
+      }
+    }
+  } catch {
+    // Ignore tabs query/remove permission edge cases
+  }
+}
+
 chrome.runtime.onInstalled.addListener(() => {
   registerContextMenus();
+  void cleanupOrphanedCapturePopups();
 });
 chrome.runtime.onStartup.addListener(() => {
   registerContextMenus();
+  void chrome.storage.session.set({ [STARTUP_AT_KEY]: Date.now() });
+  void cleanupOrphanedCapturePopups();
 });
 registerContextMenus();
 
@@ -267,7 +294,8 @@ async function openTaskPopupWindow(taskId: string): Promise<void> {
 }
 
 async function handleDownloadCreated(item: chrome.downloads.DownloadItem): Promise<void> {
-  if (!isFreshCreatedDownload(item, Date.now(), chrome.runtime.id)) {
+  const nowMs = Date.now();
+  if (!isFreshCreatedDownload(item, nowMs, chrome.runtime.id)) {
     return;
   }
   if (seenDownloadIds.has(item.id)) {
@@ -279,6 +307,14 @@ async function handleDownloadCreated(item: chrome.downloads.DownloadItem): Promi
     if (oldest !== undefined) seenDownloadIds.delete(oldest);
   }
   if (!(await markDownloadSeenIfNew(item.id))) {
+    return;
+  }
+  const startupStored = await chrome.storage.session.get(STARTUP_AT_KEY);
+  const startupAtMs =
+    typeof startupStored[STARTUP_AT_KEY] === 'number'
+      ? (startupStored[STARTUP_AT_KEY] as number)
+      : undefined;
+  if (!isFreshCreatedDownload(item, Date.now(), chrome.runtime.id, startupAtMs)) {
     return;
   }
 
@@ -375,9 +411,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     const captureId = String(message.captureId ?? '');
     void (async () => {
       try {
+        const session = captureId ? await getCapture(captureId) : undefined;
+        if (captureId && !session) {
+          sendResponse({ ok: false, missingSession: true, error: 'Capture session expired.' });
+          return;
+        }
         const prefs = await loadPrefs();
         const cfg = await ensureConnectedBridge(prefs);
-        const session = captureId ? await getCapture(captureId) : undefined;
         sendResponse({ ok: true, config: cfg, session });
       } catch (err) {
         sendResponse({ ok: false, error: String(err) });

@@ -1672,6 +1672,10 @@ async function init() {
     { type: 'pd_get_capture_session', captureId: state.captureId },
     async (res) => {
       if (!res?.ok || !res.config) {
+        if (state.captureId && res?.missingSession) {
+          window.close();
+          return;
+        }
         state.probing = false;
         state.probeError = res?.error || 'Could not reach PD Manager daemon.';
         render();
