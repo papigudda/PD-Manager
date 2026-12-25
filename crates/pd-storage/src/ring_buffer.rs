@@ -51,29 +51,29 @@ impl WriteCoalescer {
             .filter(|(k, v)| **k + v.len() as u64 == offset)
             .map(|(k, _)| *k);
 
-        if let Some(k) = prev_key {
+        let active_key = if let Some(k) = prev_key {
             if let Some(buf) = self.pending.get_mut(&k) {
                 buf.put_slice(&data);
             }
+            k
         } else {
-            let mut buf = BytesMut::with_capacity(data.len().max(64 * 1024));
+            let cap = self.segment_flush_bytes.min(1024 * 1024).max(data.len());
+            let mut buf = BytesMut::with_capacity(cap);
             buf.put_slice(&data);
             self.pending.insert(offset, buf);
-        }
+            offset
+        };
 
-        self.merge_adjacent_after(offset);
+        self.merge_adjacent_after(active_key);
 
         let mut flushed = Vec::new();
-        // Flush any individual contiguous run that grew past `segment_flush_bytes`.
-        let ready_keys: Vec<u64> = self
+        // Flush the active contiguous run once it crosses `segment_flush_bytes` without scanning the map.
+        if self
             .pending
-            .iter()
-            .filter(|(_, buf)| buf.len() >= self.segment_flush_bytes)
-            .map(|(k, _)| *k)
-            .collect();
-
-        for k in ready_keys {
-            if let Some(range) = self.flush_key(k, file)? {
+            .get(&active_key)
+            .is_some_and(|buf| buf.len() >= self.segment_flush_bytes)
+        {
+            if let Some(range) = self.flush_key(active_key, file)? {
                 flushed.push(range);
             }
         }
@@ -118,16 +118,13 @@ impl WriteCoalescer {
         }))
     }
 
-    fn merge_adjacent_after(&mut self, near_offset: u64) {
-        let target_key = self
-            .pending
-            .range(..=near_offset)
-            .next_back()
-            .map(|(k, _)| *k);
-        let Some(k) = target_key else { return };
-        let next_start = k + self.pending[&k].len() as u64;
+    fn merge_adjacent_after(&mut self, key: u64) {
+        let Some(len) = self.pending.get(&key).map(BytesMut::len) else {
+            return;
+        };
+        let next_start = key + len as u64;
         if let Some(next_buf) = self.pending.remove(&next_start) {
-            if let Some(cur) = self.pending.get_mut(&k) {
+            if let Some(cur) = self.pending.get_mut(&key) {
                 cur.put_slice(&next_buf);
             }
         }

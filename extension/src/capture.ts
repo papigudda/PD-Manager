@@ -265,7 +265,7 @@ const state: UiState = {
   folder: '',
   folderCustomized: false,
   category: 'Default Folder',
-  threadsCount: 8,
+  threadsCount: 16,
   optPrealloc: true,
   optVerifySha: true,
   expectedHash: '',
@@ -693,6 +693,7 @@ function renderCaptureLeft(): string {
             <label class="form-label" for="sel-threads">Threads</label>
             <select id="sel-threads" class="field-input">
               ${[
+                [32, '32 threads · turbo'],
                 [16, '16 threads · max speed'],
                 [8, '8 threads · dynamic work-stealing'],
                 [4, '4 threads · low overhead'],
@@ -1080,7 +1081,7 @@ function renderProgressLeft(): string {
               <span id="prog-eta-val" style="color:var(--text-muted);">ETA ${formatEta(t.eta_secs)}</span>
             </div>
           </div>
-          <div id="prog-seg-track" class="seg-track" style="margin-top:8px;grid-template-columns:repeat(${Math.min(16, segCount)},minmax(0,1fr));">
+          <div id="prog-seg-track" class="seg-track" style="margin-top:8px;grid-template-columns:repeat(${Math.min(32, segCount)},minmax(0,1fr));">
             ${renderSegTrackInner(t, pct)}
           </div>
         </div>
@@ -1198,7 +1199,7 @@ function updateProgressDom() {
 
   const segTrack = byId('prog-seg-track');
   if (segTrack) {
-    segTrack.style.gridTemplateColumns = `repeat(${Math.min(16, segCount)},minmax(0,1fr))`;
+    segTrack.style.gridTemplateColumns = `repeat(${Math.min(32, segCount)},minmax(0,1fr))`;
     segTrack.innerHTML = renderSegTrackInner(t, pct);
   }
 
@@ -1708,7 +1709,7 @@ async function init() {
         state.theme = state.appSettings.dark_theme ? 'dark' : 'light';
         state.folder = state.appSettings.default_save_dir;
         applyAutoCategoryFolder();
-        state.threadsCount = state.appSettings.default_connections || 8;
+        state.threadsCount = state.appSettings.default_connections || 16;
         state.speedCapMBs = state.appSettings.global_limit_bps
           ? Math.round(state.appSettings.global_limit_bps / MB)
           : 0;

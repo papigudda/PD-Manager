@@ -8,11 +8,12 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use http::header::{CONTENT_DISPOSITION, CONTENT_TYPE, RANGE, RETRY_AFTER};
 use pd_storage::{
-    epoch_now, sha256_file, staging_path_for, validate_resume_metadata, verify_sha256,
+    encode_hex, epoch_now, sha256_file, staging_path_for, validate_resume_metadata, verify_sha256,
     ByteIntervalSet, ByteRange, PersistedStatus, PersistedTask, SparseStagingFile, StateStore,
     WriteCoalescer,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, mpsc, watch, Mutex, Notify, RwLock};
 use wreq::Client;
 
@@ -160,7 +161,7 @@ impl Default for EngineConfig {
             db_path: std::env::temp_dir().join("pd-manager-state.sqlite"),
             ram_cache_bytes: 32 * 1024 * 1024,
             segment_flush_bytes: 1024 * 1024,
-            min_split_bytes: 512 * 1024,
+            min_split_bytes: 256 * 1024,
             global_limit_bps: None,
         }
     }
@@ -291,7 +292,7 @@ pub struct DownloadEngine {
     config: EngineConfig,
     tuning: Arc<RwLock<RuntimeTuning>>,
     app_settings: Arc<RwLock<AppSettings>>,
-    clients: Mutex<HashMap<ClientConfig, Client>>,
+    worker_clients: Mutex<HashMap<ClientConfig, Vec<Client>>>,
     store: Arc<Mutex<StateStore>>,
     limiter: Arc<TokenBucketLimiter>,
     tasks: Arc<RwLock<HashMap<String, TaskEntry>>>,
@@ -400,7 +401,7 @@ impl DownloadEngine {
             limiter: Arc::new(TokenBucketLimiter::new(config.global_limit_bps)),
             tuning: Arc::new(RwLock::new(tuning)),
             app_settings: Arc::new(RwLock::new(AppSettings::default())),
-            clients: Mutex::new(HashMap::new()),
+            worker_clients: Mutex::new(HashMap::new()),
             config,
             store: Arc::new(Mutex::new(store)),
             tasks: Arc::new(RwLock::new(initial)),
@@ -416,7 +417,7 @@ impl DownloadEngine {
             let mut t = self.tuning.write().await;
             t.ram_cache_bytes = s.ram_cache_mb.clamp(4, 256) * 1024 * 1024;
             t.segment_flush_bytes = s.segment_flush_kb.clamp(128, 8192) * 1024;
-            t.min_split_bytes = s.min_split_kb.clamp(128, 16384) * 1024;
+            t.min_split_bytes = s.min_split_kb.clamp(64, 16384) * 1024;
             t.max_concurrent_downloads = s.max_concurrent_downloads.clamp(1, 16);
             t.dynamic_segmentation = s.dynamic_segmentation;
             t.enable_aimd = s.enable_aimd;
@@ -441,18 +442,28 @@ impl DownloadEngine {
         self.promote_queued().await;
     }
 
-    async fn get_client(&self, profile: BrowserProfile, tuning: &RuntimeTuning) -> Result<Client> {
+    async fn get_worker_clients(
+        &self,
+        profile: BrowserProfile,
+        tuning: &RuntimeTuning,
+        count: usize,
+    ) -> Result<Vec<Client>> {
         let cfg = tuning.client_config(profile);
-        let mut cache = self.clients.lock().await;
-        if let Some(existing) = cache.get(&cfg) {
-            return Ok(existing.clone());
-        }
-        let client = build_http_client_with_config(&cfg)?;
-        if cache.len() > 8 {
+        let needed = count.max(1);
+        let mut cache = self.worker_clients.lock().await;
+        if cache.len() > 8 && !cache.contains_key(&cfg) {
             cache.clear();
         }
-        cache.insert(cfg, client.clone());
-        Ok(client)
+        let pool = cache.entry(cfg.clone()).or_default();
+        while pool.len() < needed {
+            pool.push(build_http_client_with_config(&cfg)?);
+        }
+        Ok(pool[..needed].to_vec())
+    }
+
+    async fn get_client(&self, profile: BrowserProfile, tuning: &RuntimeTuning) -> Result<Client> {
+        let mut list = self.get_worker_clients(profile, tuning, 1).await?;
+        Ok(list.remove(0))
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<DownloadSnapshot> {
@@ -686,7 +697,7 @@ impl DownloadEngine {
             elapsed_secs: 0,
             scheduled_start_epoch: req.scheduled_start_epoch,
             connections_active: 0,
-            connections_max: req.connections.clamp(1, 16),
+            connections_max: req.connections.clamp(1, 32),
             aimd_mode: req.aimd && tuning.enable_aimd,
             range_supported: true,
             etag: None,
@@ -1200,7 +1211,7 @@ impl DownloadEngine {
         let staging = Arc::new(SparseStagingFile::open_or_create(&part_path, Some(total_bytes))?);
 
         if !missing.is_empty() {
-            let max_conns = req.connections.clamp(1, 16);
+            let max_conns = req.connections.clamp(1, 32);
             let min_split = tuning.min_split_bytes;
             let worker_count = if total_bytes < min_split * 2 {
                 1
@@ -1208,53 +1219,82 @@ impl DownloadEngine {
                 max_conns.min((total_bytes / min_split).max(1) as usize)
             };
 
+            let worker_clients = self
+                .get_worker_clients(profile, &tuning, worker_count)
+                .await?;
+            let shared_headers = Arc::new(to_header_map(&req.headers));
             let slices = partition_missing(&missing, worker_count);
             let queue = Arc::new(Mutex::new(slices));
-            let (tx, mut rx) = mpsc::channel::<WritePacket>(512);
+            let (tx, mut rx) = mpsc::channel::<WritePacket>(2048);
             let aborted_flag = Arc::new(AtomicBool::new(false));
             let guard_error: Arc<Mutex<Option<CoreError>>> = Arc::new(Mutex::new(None));
 
-            // Writer + unified 250ms smooth rolling speed ticker
-            let engine_writer = Arc::clone(self);
+            // Dedicated blocking OS writer thread so disk writes never stall async network workers.
             let staging_writer = Arc::clone(&staging);
-            let id_writer = id.to_string();
-            let queue_writer = Arc::clone(&queue);
-            let tuning_writer = tuning.clone();
-            let writer_handle = tokio::spawn(async move {
-                let mut coalescer = WriteCoalescer::new(
-                    tuning_writer.ram_cache_bytes,
-                    tuning_writer.segment_flush_bytes,
-                );
-                let mut meter = RollingSpeedMeter::new(tuning_writer.speed_smoothing_buckets);
+            let ram_cache_bytes = tuning.ram_cache_bytes;
+            let segment_flush_bytes = tuning.segment_flush_bytes;
+            let mut disk_intervals = intervals.clone();
+            let flushed_total_atomic = Arc::new(AtomicU64::new(disk_intervals.total_downloaded()));
+            let flushed_for_writer = Arc::clone(&flushed_total_atomic);
+            let writer_handle = tokio::task::spawn_blocking(move || {
+                let mut coalescer = WriteCoalescer::new(ram_cache_bytes, segment_flush_bytes);
+                while let Some(first) = rx.blocking_recv() {
+                    let flushed = coalescer.push(first.offset, first.data, &staging_writer)?;
+                    for r in flushed {
+                        disk_intervals.add_range(r.start, r.end);
+                    }
+                    for _ in 0..63 {
+                        match rx.try_recv() {
+                            Ok(pkt) => {
+                                let flushed =
+                                    coalescer.push(pkt.offset, pkt.data, &staging_writer)?;
+                                for r in flushed {
+                                    disk_intervals.add_range(r.start, r.end);
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    flushed_for_writer.store(disk_intervals.total_downloaded(), Ordering::Relaxed);
+                }
+                let tail = coalescer.flush_all(&staging_writer)?;
+                for r in tail {
+                    disk_intervals.add_range(r.start, r.end);
+                }
+                flushed_for_writer.store(disk_intervals.total_downloaded(), Ordering::Relaxed);
+                Ok::<ByteIntervalSet, CoreError>(disk_intervals)
+            });
+
+            // Unified 250ms smooth rolling speed ticker decoupled from blocking disk I/O
+            let (ticker_stop_tx, mut ticker_stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let ticker_engine = Arc::clone(self);
+            let ticker_id = id.to_string();
+            let ticker_queue = Arc::clone(&queue);
+            let ticker_flushed = Arc::clone(&flushed_total_atomic);
+            let live_received_atomic =
+                Arc::new(AtomicU64::new(intervals.total_downloaded()));
+            let ticker_received = Arc::clone(&live_received_atomic);
+            let ticker_smoothing = tuning.speed_smoothing_buckets;
+            let ticker_handle = tokio::spawn(async move {
+                let mut meter = RollingSpeedMeter::new(ticker_smoothing);
                 let mut tick_timer = tokio::time::interval(Duration::from_millis(250));
                 tick_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut last_tick = Instant::now();
-                let mut rx_open = true;
-
-                while rx_open {
+                loop {
                     tokio::select! {
-                        maybe_pkt = rx.recv() => {
-                            match maybe_pkt {
-                                Some(pkt) => {
-                                    let flushed = coalescer.push(pkt.offset, pkt.data, &staging_writer)?;
-                                    for r in flushed {
-                                        intervals.add_range(r.start, r.end);
-                                    }
-                                }
-                                None => {
-                                    rx_open = false;
-                                }
-                            }
-                        }
+                        biased;
+                        _ = &mut ticker_stop_rx => break,
                         _ = tick_timer.tick() => {
                             let dt = last_tick.elapsed().as_secs_f64().max(0.05);
                             last_tick = Instant::now();
-                            engine_writer
+                            ticker_engine
                                 .publish_progress_tick(
-                                    &id_writer,
+                                    &ticker_id,
                                     worker_gen,
-                                    &intervals,
-                                    &queue_writer,
+                                    ticker_flushed
+                                        .load(Ordering::Relaxed)
+                                        .max(ticker_received.load(Ordering::Relaxed)),
+                                    &ticker_queue,
                                     &mut meter,
                                     dt,
                                     started_at.elapsed().as_secs(),
@@ -1263,28 +1303,9 @@ impl DownloadEngine {
                         }
                     }
                 }
-
-                let tail = coalescer.flush_all(&staging_writer)?;
-                for r in tail {
-                    intervals.add_range(r.start, r.end);
-                }
-                staging_writer.sync_data()?;
-                let dt = last_tick.elapsed().as_secs_f64().max(0.05);
-                engine_writer
-                    .publish_progress_tick(
-                        &id_writer,
-                        worker_gen,
-                        &intervals,
-                        &queue_writer,
-                        &mut meter,
-                        dt,
-                        started_at.elapsed().as_secs(),
-                    )
-                    .await;
-                Ok::<ByteIntervalSet, CoreError>(intervals)
             });
 
-            // Spawn resilient HTTP workers with lock-free atomic offset updates & tail work-stealing
+            // Spawn resilient HTTP workers with dedicated TCP connections & tail work-stealing
             let mut aimd = AimdController::new(1, max_conns, worker_count);
             let mut workers = Vec::with_capacity(worker_count);
             let dynamic_steal = tuning.dynamic_segmentation;
@@ -1292,14 +1313,14 @@ impl DownloadEngine {
             let base_retry_delay = tuning.retry_delay_secs;
             let html_guard = tuning.html_block_page_guard;
 
-            for worker_id in 0..worker_count {
-                let c = client.clone();
+            for (worker_id, c) in worker_clients.into_iter().enumerate() {
                 let u = info.final_url.clone();
-                let h = req.headers.clone();
+                let hdrs = Arc::clone(&shared_headers);
                 let fname = resolved_name.clone();
                 let q = Arc::clone(&queue);
                 let tx_w = tx.clone();
                 let lim = Arc::clone(&self.limiter);
+                let received_tot = Arc::clone(&live_received_atomic);
                 let mut ctrl = control_rx.clone();
                 let abort = Arc::clone(&aborted_flag);
                 let err_slot = Arc::clone(&guard_error);
@@ -1333,6 +1354,7 @@ impl DownloadEngine {
                         }
 
                         let resp_res = tokio::select! {
+                            biased;
                             _ = ctrl.changed() => {
                                 if *ctrl.borrow() != ControlSignal::Run {
                                     break;
@@ -1341,7 +1363,7 @@ impl DownloadEngine {
                             }
                             res = c
                                 .get(&u)
-                                .headers(to_header_map(&h))
+                                .headers((*hdrs).clone())
                                 .header(RANGE, format!("bytes={cur_offset}-{}", cur_end - 1))
                                 .send() => res,
                         };
@@ -1423,6 +1445,7 @@ impl DownloadEngine {
 
                         loop {
                             let next_item = tokio::select! {
+                                biased;
                                 _ = ctrl.changed() => {
                                     if *ctrl.borrow() != ControlSignal::Run {
                                         break;
@@ -1481,6 +1504,7 @@ impl DownloadEngine {
                             cur_offset += plen;
                             atomics.window_bytes.fetch_add(plen, Ordering::Relaxed);
                             atomics.next_offset.store(cur_offset, Ordering::Release);
+                            received_tot.fetch_add(plen, Ordering::Relaxed);
                             retries_used = 0;
 
                             if tx_w
@@ -1528,8 +1552,10 @@ impl DownloadEngine {
                 let _ = w.await;
             }
 
-            let updated_intervals = writer_handle
-                .await
+            let writer_res = writer_handle.await;
+            let _ = ticker_stop_tx.send(());
+            let _ = ticker_handle.await;
+            let updated_intervals = writer_res
                 .map_err(|e| CoreError::Transport(e.to_string()))??;
 
             if let Some(err) = guard_error.lock().await.take() {
@@ -1556,15 +1582,21 @@ impl DownloadEngine {
 
         let staging_owned = Arc::try_unwrap(staging)
             .map_err(|_| CoreError::Transport("staging handle still shared".into()))?;
-        staging_owned.finalize_atomic(&final_path)?;
-
-        let actual_sha = if let Some(expected) = &req.expected_sha256 {
-            verify_sha256(&final_path, expected)?
-        } else if tuning.auto_verify_sha256 {
-            sha256_file(&final_path)?
-        } else {
-            String::new()
-        };
+        let final_path_owned = final_path.clone();
+        let expected_sha = req.expected_sha256.clone();
+        let auto_sha = tuning.auto_verify_sha256;
+        let actual_sha = tokio::task::spawn_blocking(move || -> Result<String> {
+            staging_owned.finalize_atomic(&final_path_owned)?;
+            if let Some(expected) = &expected_sha {
+                verify_sha256(&final_path_owned, expected).map_err(Into::into)
+            } else if auto_sha {
+                sha256_file(&final_path_owned).map_err(Into::into)
+            } else {
+                Ok(String::new())
+            }
+        })
+        .await
+        .map_err(|e| CoreError::Transport(e.to_string()))??;
 
         let final_sha = if actual_sha.is_empty() {
             "Not computed (auto SHA-256 disabled)".into()
@@ -1633,21 +1665,23 @@ impl DownloadEngine {
         started_at: Instant,
         control_rx: &mut watch::Receiver<ControlSignal>,
     ) -> Result<()> {
+        let headers_map = to_header_map(&req.headers);
         let resp = tokio::select! {
+            biased;
             _ = control_rx.changed() => {
                 if *control_rx.borrow() != ControlSignal::Run {
                     return Err(CoreError::Cancelled);
                 }
                 client
                     .get(url)
-                    .headers(to_header_map(&req.headers))
+                    .headers(headers_map)
                     .send()
                     .await
                     .map_err(|e| CoreError::Transport(e.to_string()))?
             }
             res = client
                 .get(url)
-                .headers(to_header_map(&req.headers))
+                .headers(headers_map.clone())
                 .send() => res.map_err(|e| CoreError::Transport(e.to_string()))?,
         };
         let status = resp.status().as_u16();
@@ -1682,12 +1716,15 @@ impl DownloadEngine {
         let mut checked = !tuning.html_block_page_guard;
         let mut meter = RollingSpeedMeter::new(tuning.speed_smoothing_buckets);
         let mut window_bytes = 0u64;
+        let mut hasher = (req.expected_sha256.is_some() || tuning.auto_verify_sha256)
+            .then(Sha256::new);
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_tick = Instant::now();
 
         loop {
             tokio::select! {
+                biased;
                 _ = control_rx.changed() => {
                     if *control_rx.borrow() != ControlSignal::Run {
                         return Err(CoreError::Cancelled);
@@ -1724,6 +1761,9 @@ impl DownloadEngine {
                         }
                     }
                     self.limiter.acquire(chunk.len()).await;
+                    if let Some(h) = &mut hasher {
+                        h.update(&chunk);
+                    }
                     let len = chunk.len() as u64;
                     let _ = coalescer.push(offset, chunk, &staging)?;
                     offset += len;
@@ -1733,12 +1773,24 @@ impl DownloadEngine {
         }
 
         let _ = coalescer.flush_all(&staging)?;
-        staging.finalize_atomic(final_path)?;
+        let final_path_owned = final_path.to_path_buf();
+        tokio::task::spawn_blocking(move || staging.finalize_atomic(&final_path_owned))
+            .await
+            .map_err(|e| CoreError::Transport(e.to_string()))??;
 
-        let actual_sha = if let Some(expected) = &req.expected_sha256 {
-            verify_sha256(final_path, expected)?
-        } else if tuning.auto_verify_sha256 {
-            sha256_file(final_path)?
+        let actual_sha = if let Some(h) = hasher {
+            let computed = encode_hex(&h.finalize());
+            if let Some(expected) = &req.expected_sha256 {
+                if !computed.eq_ignore_ascii_case(expected.trim()) {
+                    return Err(CoreError::Storage(
+                        pd_storage::StorageError::ChecksumMismatch {
+                            expected: expected.trim().to_ascii_lowercase(),
+                            actual: computed,
+                        },
+                    ));
+                }
+            }
+            computed
         } else {
             String::new()
         };
@@ -1807,7 +1859,7 @@ impl DownloadEngine {
         &self,
         id: &str,
         worker_gen: u64,
-        intervals: &ByteIntervalSet,
+        disk_written: u64,
         queue: &Arc<Mutex<Vec<WorkerSlice>>>,
         meter: &mut RollingSpeedMeter,
         dt_secs: f64,
@@ -1861,11 +1913,12 @@ impl DownloadEngine {
             {
                 return;
             }
-            entry.intervals = intervals.clone();
             let live_written: u64 = segments.iter().map(|s| s.downloaded_bytes).sum();
-            let disk_written = intervals.total_downloaded();
             let total = entry.snapshot.total_bytes;
-            let downloaded = live_written.max(disk_written).min(if total > 0 { total } else { u64::MAX });
+            let downloaded = live_written
+                .max(disk_written)
+                .max(entry.snapshot.downloaded_bytes)
+                .min(if total > 0 { total } else { u64::MAX });
             entry.snapshot.downloaded_bytes = downloaded;
             entry.snapshot.speed_bps = smoothed_total;
             entry.snapshot.elapsed_secs = elapsed_secs;
@@ -2022,7 +2075,7 @@ async fn acquire_work(
         return None;
     }
 
-    let steal_floor = (min_split_bytes / 2).max(128 * 1024);
+    let steal_floor = (min_split_bytes / 4).max(64 * 1024);
     let my_bps = q
         .iter()
         .find(|s| s.id == worker_id)
@@ -2047,7 +2100,7 @@ async fn acquire_work(
         })
         .collect();
 
-    let decision = choose_proportional_steal(my_bps, &active, steal_floor, 0.04)?;
+    let decision = choose_proportional_steal(my_bps, &active, steal_floor, 0.02)?;
     if let Some(target) = q.iter().find(|s| s.id == decision.target_worker_id) {
         let cur_next = target.atomics.next_offset.load(Ordering::Acquire);
         if decision.split_at <= cur_next.saturating_add(64 * 1024) {

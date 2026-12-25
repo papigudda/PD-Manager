@@ -34,7 +34,7 @@ enum Commands {
         output_dir: Option<PathBuf>,
         #[arg(short = 'n', long = "name")]
         filename: Option<String>,
-        #[arg(short = 'x', long = "connections", default_value_t = 8)]
+        #[arg(short = 'x', long = "connections", default_value_t = 16)]
         connections: usize,
         #[arg(long = "no-aimd")]
         no_aimd: bool,
@@ -280,7 +280,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let counts: Vec<usize> = conns_list
                 .split(',')
                 .filter_map(|s| s.trim().parse::<usize>().ok())
-                .filter(|&c| c >= 1 && c <= 16)
+                .filter(|&c| c >= 1 && c <= 32)
                 .collect();
             let tmp = std::env::temp_dir().join("pd-bench");
             std::fs::create_dir_all(&tmp)?;

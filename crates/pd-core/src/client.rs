@@ -98,8 +98,7 @@ pub fn build_http_client_with_config(cfg: &ClientConfig) -> Result<Client> {
         .tcp_nodelay(true)
         .tcp_keepalive(Some(Duration::from_secs(30)))
         .tcp_keepalive_interval(Some(Duration::from_secs(10)))
-        .tcp_recv_buffer_size(Some(512 * 1024))
-        .pool_max_idle_per_host(32)
+        .pool_max_idle_per_host(64)
         .pool_idle_timeout(Some(Duration::from_secs(90)));
 
     match cfg.proxy_mode {

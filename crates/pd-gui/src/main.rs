@@ -740,7 +740,7 @@ impl PdGuiApp {
                     .trim()
                     .parse::<usize>()
                     .unwrap_or(self.settings.default_connections)
-                    .clamp(1, 16);
+                    .clamp(1, 32);
                 let sha = {
                     let trimmed = self.new_sha256.trim();
                     if trimmed.is_empty() {

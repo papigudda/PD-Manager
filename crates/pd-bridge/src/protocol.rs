@@ -68,7 +68,7 @@ impl BridgeCommand {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .map(|s| pd_core::guard::sanitize_filename(&s)),
-            connections: connections.unwrap_or(8).clamp(1, 16),
+            connections: connections.unwrap_or(16).clamp(1, 32),
             aimd: true,
             expected_sha256: expected_sha256.filter(|s| !s.trim().is_empty()),
             tls_profile: tls_profile.unwrap_or_else(|| "chrome".into()),

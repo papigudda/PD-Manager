@@ -222,6 +222,7 @@ impl TokenBucketLimiter {
         }
     }
 
+    #[inline]
     pub async fn acquire(&self, bytes: usize) {
         let rate = self.limit_bps.load(Ordering::Relaxed);
         if rate == 0 || bytes == 0 {

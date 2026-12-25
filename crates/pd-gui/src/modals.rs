@@ -205,7 +205,7 @@ impl SettingsDraft {
             .trim()
             .parse::<usize>()
             .unwrap_or(base.default_connections)
-            .clamp(1, 16);
+            .clamp(1, 32);
         s.max_concurrent_downloads = self
             .max_concurrent_downloads
             .trim()
@@ -219,7 +219,7 @@ impl SettingsDraft {
             .trim()
             .parse::<u64>()
             .unwrap_or(base.min_split_kb)
-            .clamp(128, 16384);
+            .clamp(64, 16384);
         s.global_limit_enabled = self.global_limit_enabled;
         s.global_limit_mbps = self
             .global_limit_mbps
@@ -419,8 +419,8 @@ fn view_new_download_modal<'a>(app: &'a PdGuiApp, p: Palette) -> Element<'a, Mes
             .spacing(4)
             .width(Length::FillPortion(2)),
             column![
-                field_label("Connections (1-16)", p),
-                text_input("8", &app.new_conns)
+                field_label("Connections (1-32)", p),
+                text_input("16", &app.new_conns)
                     .on_input(Message::NewConnsChanged)
                     .padding(7)
                     .style(move |_, st| native_input_style(p, st)),
@@ -994,8 +994,8 @@ fn view_settings_modal<'a>(app: &'a PdGuiApp, p: Palette) -> Element<'a, Message
             text("Connections, Speed Consistency & Retries").size(14),
             row![
                 column![
-                    field_label("Default Connections / File (1-16)", p),
-                    text_input("8", &d.default_connections)
+                    field_label("Default Connections / File (1-32)", p),
+                    text_input("16", &d.default_connections)
                         .on_input(Message::DraftDefaultConns)
                         .padding(6)
                         .style(move |_, st| native_input_style(p, st)),
@@ -1013,7 +1013,7 @@ fn view_settings_modal<'a>(app: &'a PdGuiApp, p: Palette) -> Element<'a, Message
                 .width(Length::Fill),
                 column![
                     field_label("Min Segment Split (KB)", p),
-                    text_input("512", &d.min_split_kb)
+                    text_input("256", &d.min_split_kb)
                         .on_input(Message::DraftMinSplitKb)
                         .padding(6)
                         .style(move |_, st| native_input_style(p, st)),

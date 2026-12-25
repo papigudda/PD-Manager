@@ -19,7 +19,7 @@ pub fn encode_hex(bytes: &[u8]) -> String {
 pub fn sha256_file(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 256 * 1024];
+    let mut buf = vec![0u8; 1024 * 1024];
     loop {
         let read = file.read(&mut buf)?;
         if read == 0 {
@@ -33,7 +33,7 @@ pub fn sha256_file(path: &Path) -> Result<String> {
 pub fn blake3_file(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; 256 * 1024];
+    let mut buf = vec![0u8; 1024 * 1024];
     loop {
         let read = file.read(&mut buf)?;
         if read == 0 {
