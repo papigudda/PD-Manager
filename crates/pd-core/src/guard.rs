@@ -3,7 +3,7 @@ const BINARY_EXTENSIONS: &[&str] = &[
     ".iso", ".img", ".zip", ".7z", ".tar", ".gz", ".xz", ".zst", ".bz2", ".rar",
     ".exe", ".msi", ".dmg", ".pkg", ".deb", ".rpm", ".apk", ".appimage",
     ".mp4", ".mkv", ".webm", ".avi", ".mov", ".mp3", ".flac", ".wav",
-    ".bin", ".whl", ".pt", ".safetensors", ".onnx",
+    ".bin", ".whl", ".pt", ".safetensors", ".onnx", ".torrent",
 ];
 
 pub fn looks_like_binary_filename(filename: &str) -> bool {
@@ -261,6 +261,13 @@ mod tests {
             None,
             waf,
             "ubuntu.iso"
+        )
+        .is_some());
+        assert!(detect_html_block_page(
+            Some("application/x-bittorrent"),
+            None,
+            waf,
+            "ubuntu.torrent"
         )
         .is_some());
 

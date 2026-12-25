@@ -10,6 +10,7 @@ export interface ExtensionPrefs {
   bypassDomains: string[];
   bridgePort: number;
   bridgeToken: string;
+  extraExtensions?: string[];
 }
 
 export interface ModifierState {
@@ -56,7 +57,22 @@ const BINARY_EXTS = [
   '.deb',
   '.rpm',
   '.bin',
+  '.torrent',
 ];
+
+const TORRENT_MIME_TYPES = new Set([
+  'application/x-bittorrent',
+  'application/bittorrent',
+]);
+
+export function parseExtensionTokens(raw: string): string[] {
+  const tokens = raw
+    .split(/[\s,;]+/)
+    .map((s) => s.trim().toLowerCase().replace(/^\*+/, ''))
+    .filter(Boolean)
+    .map((s) => (s.startsWith('.') ? s : `.${s}`));
+  return Array.from(new Set(tokens));
+}
 
 const IMAGE_EXTS = [
   '.jpg',
@@ -194,6 +210,7 @@ export function shouldInterceptDownload(
   fileSizeBytes: number,
   prefs: ExtensionPrefs,
   holdKeyActive: boolean,
+  mimeType = '',
 ): boolean {
   if (!prefs.enabled || holdKeyActive) return false;
   if (!/^https?:\/\//i.test(url)) return false;
@@ -214,8 +231,20 @@ export function shouldInterceptDownload(
     return false;
   }
 
-  const lowerTarget = (filename || url.split('?')[0]).toLowerCase();
-  const matchesKnownDownloadExt = BINARY_EXTS.some((ext) => lowerTarget.endsWith(ext));
+  const fileLower = filename.trim().toLowerCase();
+  const urlPath = url.split(/[?#]/)[0].toLowerCase();
+  const lowerTarget = fileLower || urlPath;
+  const lowerMime = mimeType.split(';')[0].trim().toLowerCase();
+  const isTorrentMime = TORRENT_MIME_TYPES.has(lowerMime);
+  const knownExts =
+    prefs.extraExtensions && prefs.extraExtensions.length > 0
+      ? [...BINARY_EXTS, ...prefs.extraExtensions]
+      : BINARY_EXTS;
+
+  const matchesExt = (ext: string) =>
+    lowerTarget.endsWith(ext) || urlPath.endsWith(ext);
+
+  const matchesKnownDownloadExt = isTorrentMime || knownExts.some(matchesExt);
   const matchesImageExt = IMAGE_EXTS.some((ext) => lowerTarget.endsWith(ext));
 
   if (matchesImageExt) {
@@ -228,9 +257,12 @@ export function shouldInterceptDownload(
   }
 
   if (matchesKnownDownloadExt) {
-    // Capture known download extensions even under 2 MB (e.g. tools, archives, test files)
-    // unless Chrome explicitly reports a tiny < 512 B stub or user configured higher minimum.
-    if (fileSizeBytes >= 0 && fileSizeBytes < 512) {
+    const isTorrent =
+      isTorrentMime || fileLower.endsWith('.torrent') || urlPath.endsWith('.torrent');
+    // Capture known download extensions even under 2 MB (e.g. .torrent, tools, archives)
+    // unless Chrome explicitly reports a tiny stub (allow valid small .torrent files >= 1 B).
+    const minBytes = isTorrent ? 1 : 512;
+    if (fileSizeBytes >= 0 && fileSizeBytes < minBytes) {
       return false;
     }
     return true;

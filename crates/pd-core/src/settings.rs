@@ -147,7 +147,7 @@ fn default_pictures_folder() -> String {
 }
 
 fn default_captured_extensions() -> String {
-    "ZIP RAR 7Z TAR GZ XZ EXE MSI ISO DMG APK MP4 MKV WEBM MP3 FLAC JPG JPEG PNG WEBP GIF PDF BIN"
+    "ZIP RAR 7Z TAR GZ XZ EXE MSI ISO DMG APK MP4 MKV WEBM MP3 FLAC JPG JPEG PNG WEBP GIF PDF BIN TORRENT"
         .into()
 }
 
@@ -155,7 +155,7 @@ fn default_legacy_config_version() -> u32 {
     1
 }
 
-const LATEST_CONFIG_VERSION: u32 = 2;
+const LATEST_CONFIG_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -348,7 +348,9 @@ impl AppSettings {
         let mut settings: Self = serde_json::from_str(&raw).unwrap_or_default();
         // Upgrade v1 configs once so IDM-style lazy category folders (Compressed/Documents/Video/Music/Pictures/Programs) work out of the box.
         if settings.config_version < LATEST_CONFIG_VERSION {
-            settings.auto_categorize = true;
+            if settings.config_version < 2 {
+                settings.auto_categorize = true;
+            }
             if settings.categories.pictures.trim().is_empty() {
                 let base = if settings.default_save_dir.trim().is_empty() {
                     default_downloads_base()
@@ -359,6 +361,16 @@ impl AppSettings {
             }
             if !settings.captured_extensions.to_ascii_uppercase().contains("JPG") {
                 settings.captured_extensions = default_captured_extensions();
+            } else if !settings
+                .captured_extensions
+                .to_ascii_uppercase()
+                .contains("TORRENT")
+            {
+                if settings.captured_extensions.trim().is_empty() {
+                    settings.captured_extensions = default_captured_extensions();
+                } else {
+                    settings.captured_extensions.push_str(" TORRENT");
+                }
             }
             settings.config_version = LATEST_CONFIG_VERSION;
             let _ = settings.save(path);
@@ -502,11 +514,28 @@ mod tests {
         assert!(migrated.auto_categorize);
         assert!(!migrated.categories.pictures.is_empty());
 
-        // Explicit user disable after v2 must remain disabled
+        // Explicit user disable after v2/v3 must remain disabled and preserve custom list
         let mut custom = migrated;
         custom.auto_categorize = false;
         custom.save(&v1_path).unwrap();
-        assert!(!AppSettings::load_or_default(&v1_path).auto_categorize);
+        let reloaded_custom = AppSettings::load_or_default(&v1_path);
+        assert!(!reloaded_custom.auto_categorize);
+        assert!(reloaded_custom
+            .captured_extensions
+            .to_ascii_uppercase()
+            .contains("TORRENT"));
+
+        // Legacy v2 JSON without TORRENT migrates once to include TORRENT without overriding auto_categorize
+        let v2_path = dir.path().join("legacy_v2.json");
+        fs::write(
+            &v2_path,
+            r#"{"config_version":2,"auto_categorize":false,"captured_extensions":"ZIP RAR JPG"}"#,
+        )
+        .unwrap();
+        let migrated_v2 = AppSettings::load_or_default(&v2_path);
+        assert_eq!(migrated_v2.config_version, LATEST_CONFIG_VERSION);
+        assert!(!migrated_v2.auto_categorize);
+        assert!(migrated_v2.captured_extensions.contains("TORRENT"));
     }
 
     #[test]

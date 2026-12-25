@@ -6,6 +6,7 @@ import {
   RequestHeaderCache,
   isFreshCreatedDownload,
   isHoldKeyPressed,
+  parseExtensionTokens,
   shouldInterceptDownload,
 } from '../headerCache';
 
@@ -83,6 +84,45 @@ describe('shouldInterceptDownload', () => {
     ).toBe(true);
     expect(
       shouldInterceptDownload('https://cdn.example.org/tool.zip', 'tool.zip', 500_000, DEFAULT_PREFS, false),
+    ).toBe(true);
+
+    // Captures .torrent files by extension, URL, small size, MIME type, or desktop extraExtensions
+    expect(
+      shouldInterceptDownload(
+        'https://releases.ubuntu.com/24.04/ubuntu.iso.torrent',
+        'ubuntu.iso.torrent',
+        45_000,
+        DEFAULT_PREFS,
+        false,
+      ),
+    ).toBe(true);
+    expect(
+      shouldInterceptDownload(
+        'https://tracker.example.org/download.php?id=99',
+        '',
+        320,
+        DEFAULT_PREFS,
+        false,
+        'application/x-bittorrent; charset=binary',
+      ),
+    ).toBe(true);
+    expect(
+      shouldInterceptDownload(
+        'https://releases.example.org/ubuntu.iso.torrent?token=1',
+        'ubuntu.iso',
+        24_000,
+        DEFAULT_PREFS,
+        false,
+      ),
+    ).toBe(true);
+    expect(
+      shouldInterceptDownload(
+        'https://cdn.example.org/bundle.vsix',
+        'bundle.vsix',
+        120_000,
+        { ...DEFAULT_PREFS, extraExtensions: parseExtensionTokens('ZIP TORRENT VSIX') },
+        false,
+      ),
     ).toBe(true);
   });
 

@@ -1,13 +1,16 @@
 import {
+  bridgeGetSettings,
   bridgeListTasks,
   ensureConnectedBridge,
   loadPrefs,
+  savePrefs,
   type BridgeConfig,
 } from './bridgeClient';
 import {
   isFreshCreatedDownload,
   isHoldKeyPressed,
   type ModifierState,
+  parseExtensionTokens,
   RequestHeaderCache,
   shouldInterceptDownload,
 } from './headerCache';
@@ -38,21 +41,33 @@ const MAX_SEEN_DOWNLOAD_IDS = 250;
 const MENU_DOWNLOAD_ID = 'pd-download-with-manager';
 
 const headerCache = new RequestHeaderCache(60_000, 300);
-const seenDownloadIds = new Set<number>();
+const capturedDownloadIds = new Set<number>();
+const evaluatingDownloadIds = new Set<number>();
 let modState: ModifierState = { alt: false, ctrl: false, shift: false };
+let lastSettingsSyncMs = 0;
 
-async function markDownloadSeenIfNew(downloadId: number): Promise<boolean> {
+async function isDownloadAlreadySeen(downloadId: number): Promise<boolean> {
+  const stored = await chrome.storage.session.get(SEEN_DOWNLOADS_KEY);
+  const existing = (stored[SEEN_DOWNLOADS_KEY] as number[] | undefined) ?? [];
+  return existing.includes(downloadId);
+}
+
+async function markDownloadCaptured(downloadId: number): Promise<void> {
+  capturedDownloadIds.add(downloadId);
+  if (capturedDownloadIds.size > MAX_SEEN_DOWNLOAD_IDS) {
+    const oldest = capturedDownloadIds.values().next().value;
+    if (oldest !== undefined) capturedDownloadIds.delete(oldest);
+  }
   const stored = await chrome.storage.session.get(SEEN_DOWNLOADS_KEY);
   const existing = (stored[SEEN_DOWNLOADS_KEY] as number[] | undefined) ?? [];
   if (existing.includes(downloadId)) {
-    return false;
+    return;
   }
   const updated = [...existing, downloadId];
   if (updated.length > MAX_SEEN_DOWNLOAD_IDS) {
     updated.splice(0, updated.length - MAX_SEEN_DOWNLOAD_IDS);
   }
   await chrome.storage.session.set({ [SEEN_DOWNLOADS_KEY]: updated });
-  return true;
 }
 
 async function saveCapture(session: CaptureSession): Promise<void> {
@@ -204,6 +219,22 @@ chrome.downloads.onCreated.addListener((item) => {
   void handleDownloadCreated(item);
 });
 
+chrome.downloads.onChanged.addListener((delta) => {
+  if (!delta.filename?.current) return;
+  if (capturedDownloadIds.has(delta.id) || evaluatingDownloadIds.has(delta.id)) return;
+  void (async () => {
+    try {
+      const items = await chrome.downloads.search({ id: delta.id });
+      const item = items[0];
+      if (item) {
+        await handleDownloadCreated(item);
+      }
+    } catch {
+      // ignore transient search errors
+    }
+  })();
+});
+
 chrome.windows.onRemoved.addListener((winId) => {
   void (async () => {
     const rec = await popWindowRecord(winId);
@@ -298,75 +329,103 @@ async function handleDownloadCreated(item: chrome.downloads.DownloadItem): Promi
   if (!isFreshCreatedDownload(item, nowMs, chrome.runtime.id)) {
     return;
   }
-  if (seenDownloadIds.has(item.id)) {
+  if (capturedDownloadIds.has(item.id) || evaluatingDownloadIds.has(item.id)) {
     return;
   }
-  seenDownloadIds.add(item.id);
-  if (seenDownloadIds.size > MAX_SEEN_DOWNLOAD_IDS) {
-    const oldest = seenDownloadIds.values().next().value;
-    if (oldest !== undefined) seenDownloadIds.delete(oldest);
-  }
-  if (!(await markDownloadSeenIfNew(item.id))) {
-    return;
-  }
-  const startupStored = await chrome.storage.session.get(STARTUP_AT_KEY);
-  const startupAtMs =
-    typeof startupStored[STARTUP_AT_KEY] === 'number'
-      ? (startupStored[STARTUP_AT_KEY] as number)
-      : undefined;
-  if (!isFreshCreatedDownload(item, Date.now(), chrome.runtime.id, startupAtMs)) {
-    return;
-  }
-
-  const prefs = await loadPrefs();
-  const targetUrl = item.finalUrl || item.url;
-  const holdPressed = isHoldKeyPressed(prefs.holdKeyBypass, modState);
-  const shouldCapture = shouldInterceptDownload(
-    targetUrl,
-    item.filename || '',
-    item.totalBytes ?? item.fileSize ?? -1,
-    prefs,
-    holdPressed,
-  );
-
-  if (!shouldCapture) return;
-
+  evaluatingDownloadIds.add(item.id);
   try {
-    await chrome.downloads.pause(item.id);
-  } catch {
-    // Some streams complete immediately or cannot pause
-  }
-
-  try {
-    await ensureConnectedBridge(prefs);
-  } catch {
-    // Desktop app & Native Host unavailable -> seamlessly resume native browser download
-    try {
-      await chrome.downloads.resume(item.id);
-    } catch {
-      // Ignore
+    if (await isDownloadAlreadySeen(item.id)) {
+      capturedDownloadIds.add(item.id);
+      return;
     }
-    return;
-  }
+    const startupStored = await chrome.storage.session.get(STARTUP_AT_KEY);
+    const startupAtMs =
+      typeof startupStored[STARTUP_AT_KEY] === 'number'
+        ? (startupStored[STARTUP_AT_KEY] as number)
+        : undefined;
+    if (!isFreshCreatedDownload(item, Date.now(), chrome.runtime.id, startupAtMs)) {
+      return;
+    }
 
-  const capturedHeaders = await attachCookiesIfMissing(targetUrl, headerCache.get(targetUrl));
-  if (item.referrer && !capturedHeaders.Referer) {
-    capturedHeaders.Referer = item.referrer;
-  }
+    const prefs = await loadPrefs();
+    const targetUrl = item.finalUrl || item.url;
+    const holdPressed = isHoldKeyPressed(prefs.holdKeyBypass, modState);
+    const shouldCapture = shouldInterceptDownload(
+      targetUrl,
+      item.filename || '',
+      item.totalBytes ?? item.fileSize ?? -1,
+      prefs,
+      holdPressed,
+      item.mime || '',
+    );
 
-  const baseName = item.filename ? item.filename.split(/[\\/]/).pop() : undefined;
-  await openCapturePopupWindow({
-    url: targetUrl,
-    originPageUrl: item.referrer || undefined,
-    filename: baseName,
-    totalBytes: item.totalBytes > 0 ? item.totalBytes : undefined,
-    headers: capturedHeaders,
-    chromeDownloadId: item.id,
-  });
+    if (!shouldCapture) return;
+
+    await markDownloadCaptured(item.id);
+
+    try {
+      await chrome.downloads.pause(item.id);
+    } catch {
+      // Some streams complete immediately or cannot pause
+    }
+
+    try {
+      await ensureConnectedBridge(prefs);
+    } catch {
+      // Desktop app & Native Host unavailable -> seamlessly resume native browser download
+      try {
+        await chrome.downloads.resume(item.id);
+      } catch {
+        // Ignore
+      }
+      return;
+    }
+
+    const capturedHeaders = await attachCookiesIfMissing(targetUrl, headerCache.get(targetUrl));
+    if (item.referrer && !capturedHeaders.Referer) {
+      capturedHeaders.Referer = item.referrer;
+    }
+
+    const baseName = item.filename ? item.filename.split(/[\\/]/).pop() : undefined;
+    await openCapturePopupWindow({
+      url: targetUrl,
+      originPageUrl: item.referrer || undefined,
+      filename: baseName,
+      totalBytes: item.totalBytes > 0 ? item.totalBytes : undefined,
+      headers: capturedHeaders,
+      chromeDownloadId: item.id,
+    });
+  } finally {
+    evaluatingDownloadIds.delete(item.id);
+  }
 }
 
-async function refreshActionBadge(cfg: BridgeConfig): Promise<void> {
+async function syncDesktopCapturePrefs(cfg: BridgeConfig, force = false): Promise<void> {
+  const now = Date.now();
+  if (!force && now - lastSettingsSyncMs < 30_000) {
+    return;
+  }
+  lastSettingsSyncMs = now;
   try {
+    const remote = await bridgeGetSettings(cfg);
+    const parsed = parseExtensionTokens(remote.captured_extensions ?? '');
+    const prefs = await loadPrefs();
+    const prev = prefs.extraExtensions ?? [];
+    if (parsed.join(',') !== prev.join(',')) {
+      await savePrefs({ ...prefs, extraExtensions: parsed });
+    }
+  } catch {
+    // ignore transient settings sync failure
+  }
+}
+
+async function refreshActionBadge(cfg: BridgeConfig, syncSettings = false): Promise<void> {
+  try {
+    if (syncSettings) {
+      await syncDesktopCapturePrefs(cfg, true);
+    } else {
+      void syncDesktopCapturePrefs(cfg, false);
+    }
     const tasks = await bridgeListTasks(cfg);
     const active = tasks.filter(
       (t) => t.status === 'downloading' || t.status === 'probing',
@@ -400,7 +459,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     void loadPrefs()
       .then((prefs) => ensureConnectedBridge(prefs))
       .then(async (cfg) => {
-        await refreshActionBadge(cfg);
+        await refreshActionBadge(cfg, true);
         sendResponse({ ok: true, config: cfg });
       })
       .catch((err: unknown) => sendResponse({ ok: false, error: String(err) }));
